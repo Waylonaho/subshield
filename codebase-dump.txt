@@ -1114,6 +1114,22 @@ function slugifyState(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
 }
 
+// Wave 1: 12 states with statutory lien waiver forms
+const WAVE_1_WAIVER_CODES = [
+  "AZ",
+  "CA",
+  "FL",
+  "GA",
+  "MA",
+  "MI",
+  "MO",
+  "MS",
+  "NV",
+  "TX",
+  "UT",
+  "WY",
+];
+
 export default function sitemap(): MetadataRoute.Sitemap {
   const baseUrl = "https://www.subshieldhq.com";
   const now = new Date();
@@ -1124,6 +1140,30 @@ export default function sitemap(): MetadataRoute.Sitemap {
       lastModified: now,
       changeFrequency: "weekly",
       priority: 1.0,
+    },
+    {
+      url: `${baseUrl}/tools`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
+      url: `${baseUrl}/calculators`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
+      url: `${baseUrl}/lien-deadlines`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
+      url: `${baseUrl}/notices`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
     },
     {
       url: `${baseUrl}/tools/labor-burden-calculator`,
@@ -1149,8 +1189,14 @@ export default function sitemap(): MetadataRoute.Sitemap {
       changeFrequency: "monthly",
       priority: 0.8,
     },
-        {
+    {
       url: `${baseUrl}/guides/mechanics-lien-deadlines-by-state`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
+      url: `${baseUrl}/guides/retainage-and-pay-when-paid-by-state`,
       lastModified: now,
       changeFrequency: "monthly",
       priority: 0.9,
@@ -1168,6 +1214,12 @@ export default function sitemap(): MetadataRoute.Sitemap {
       priority: 0.4,
     },
     {
+      url: `${baseUrl}/contact`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.4,
+    },
+    {
       url: `${baseUrl}/privacy`,
       lastModified: now,
       changeFrequency: "monthly",
@@ -1178,24 +1230,6 @@ export default function sitemap(): MetadataRoute.Sitemap {
       lastModified: now,
       changeFrequency: "monthly",
       priority: 0.3,
-    },
-    {
-      url: `${baseUrl}/contact`,
-      lastModified: now,
-      changeFrequency: "monthly",
-      priority: 0.4,
-    },
-        {
-      url: `${baseUrl}/tools`,
-      lastModified: now,
-      changeFrequency: "monthly",
-      priority: 0.9,
-    },
-        {
-      url: `${baseUrl}/guides/retainage-and-pay-when-paid-by-state`,
-      lastModified: now,
-      changeFrequency: "monthly",
-      priority: 0.9,
     },
   ];
 
@@ -1226,11 +1260,23 @@ export default function sitemap(): MetadataRoute.Sitemap {
     priority: 0.8,
   }));
 
+  const stateWaiverWave1Routes: MetadataRoute.Sitemap = WAVE_1_WAIVER_CODES.filter(
+    (code) => Boolean(STATE_LIEN_RULES[code])
+  ).map((code) => ({
+    url: `${baseUrl}/tools/lien-waiver-generator/${slugifyState(
+      STATE_LIEN_RULES[code].name
+    )}`,
+    lastModified: now,
+    changeFrequency: "monthly",
+    priority: 0.85,
+  }));
+
   return [
     ...staticRoutes,
     ...tradeRoutes,
     ...stateDeadlineRoutes,
     ...stateNoticeRoutes,
+    ...stateWaiverWave1Routes,
   ];
 }
 
