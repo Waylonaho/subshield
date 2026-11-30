@@ -5480,10 +5480,20 @@ function formatIsoDate(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
+function getDaysRemaining(targetDate: Date | null): number | null {
+  if (!targetDate) return null;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const target = new Date(targetDate);
+  target.setHours(0, 0, 0, 0);
+  return Math.ceil((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+}
+
 export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
   const [projectName, setProjectName] = useState<string>(`${rule.name} Commercial Job`);
   const [firstWorkDate, setFirstWorkDate] = useState<string>("");
   const [lastWorkDate, setLastWorkDate] = useState<string>("");
+  const [unpaidAmount, setUnpaidAmount] = useState<string>("15000");
 
   const { prelimDate, lienDate } = useMemo(() => {
     let pDate: Date | null = null;
@@ -5509,6 +5519,58 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
 
     return { prelimDate: pDate, lienDate: lDate };
   }, [rule, firstWorkDate, lastWorkDate]);
+
+  const lienDaysLeft = useMemo(() => getDaysRemaining(lienDate), [lienDate]);
+  const prelimDaysLeft = useMemo(() => getDaysRemaining(prelimDate), [prelimDate]);
+
+  const parsedBalance = Number(unpaidAmount.replace(/[^0-9.]/g, "")) || 0;
+
+  const riskStatus = useMemo(() => {
+    if (lienDaysLeft === null && prelimDaysLeft === null) return null;
+
+    if ((lienDaysLeft !== null && lienDaysLeft < 0)) {
+      return {
+        level: "EXPIRED",
+        badgeClass: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+        boxClass: "bg-rose-950/40 border-rose-500/40",
+        headline: `Statutory Lien Window Expired (${Math.abs(lienDaysLeft)} Days Ago)`,
+        detail: `Based on your last work date, the ${rule.lienFilingDays}-day ${rule.name} recording window has passed. Check whether a valid punch-list or change-order furnishing date applies, or consult a ${rule.name} construction attorney about breach-of-contract / bond remedies.`,
+      };
+    }
+
+    if (
+      (lienDaysLeft !== null && lienDaysLeft <= 21) ||
+      (prelimDaysLeft !== null && prelimDaysLeft >= 0 && prelimDaysLeft <= 7)
+    ) {
+      return {
+        level: "HIGH RISK — ACTION REQUIRED",
+        badgeClass: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+        boxClass: "bg-amber-950/35 border-amber-500/40",
+        headline:
+          lienDaysLeft !== null && lienDaysLeft <= 21
+            ? `Urgent: Only ${lienDaysLeft} Days Left to Record Your ${rule.name} Lien`
+            : `Urgent: Preliminary Notice Due in ${prelimDaysLeft} Days`,
+        detail:
+          parsedBalance > 0
+            ? `You have $${parsedBalance.toLocaleString()} at risk. Send a Certified Mail Notice of Intent immediately so you still have time to record before the cutoff.`
+            : `Send your statutory notice via Certified Mail immediately to preserve priority before the filing window closes.`,
+      };
+    }
+
+    return {
+      level: "ACTIVE WINDOW — PROTECTED",
+      badgeClass: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+      boxClass: "bg-emerald-950/30 border-emerald-500/35",
+      headline:
+        lienDaysLeft !== null
+          ? `${lienDaysLeft} Calendar Days Remaining in Your ${rule.name} Lien Window`
+          : `Preliminary Notice Window Active (${prelimDaysLeft} Days Remaining)`,
+      detail:
+        parsedBalance > 0
+          ? `Your $${parsedBalance.toLocaleString()} balance is currently within the statutory window. Put this job on automated countdown alerts so a slow-paying GC cannot run out the clock.`
+          : `Your job is within the statutory protection window. Export calendar reminders or enable automated email warnings below.`,
+    };
+  }, [lienDaysLeft, prelimDaysLeft, parsedBalance, rule]);
 
   const handleDownloadCalendar = () => {
     if (!prelimDate && !lienDate) {
@@ -5558,7 +5620,7 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
       <div className="border-b border-slate-800 pb-4 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-xl font-bold text-white">
-            {rule.name} ({rule.code}) Mechanics Lien Deadline Calculator
+            Check Your {rule.name} ({rule.code}) Lien Risk &amp; Cutoff Dates
           </h2>
           <p className="text-xs text-slate-400 mt-1">
             Statute Reference: {rule.statutoryNoticeName}
@@ -5569,7 +5631,7 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
         </span>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
             Project / Job Name
@@ -5584,7 +5646,7 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
 
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-            First Day of Work / Delivery
+            First Day of Work
           </label>
           <input
             type="date"
@@ -5596,7 +5658,7 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
 
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-            Last Day of Work / Completion
+            Last Day of Work
           </label>
           <input
             type="date"
@@ -5605,7 +5667,41 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-amber-500"
           />
         </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+            Unpaid Balance ($)
+          </label>
+          <input
+            type="number"
+            min="0"
+            value={unpaidAmount}
+            onChange={(e) => setUnpaidAmount(e.target.value)}
+            placeholder="15000"
+            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm font-mono focus:outline-none focus:border-amber-500"
+          />
+        </div>
       </div>
+
+      {/* Live Risk Assessment Banner */}
+      {riskStatus && (
+        <div className={`p-5 rounded-xl border space-y-2 ${riskStatus.boxClass}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span
+              className={`text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${riskStatus.badgeClass}`}
+            >
+              {riskStatus.level}
+            </span>
+            {parsedBalance > 0 && (
+              <span className="text-xs font-mono text-slate-200">
+                Receivable at Risk: <strong>${parsedBalance.toLocaleString()}</strong>
+              </span>
+            )}
+          </div>
+          <h3 className="text-base font-extrabold text-white">{riskStatus.headline}</h3>
+          <p className="text-xs text-slate-300 leading-relaxed">{riskStatus.detail}</p>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 p-6 rounded-xl bg-slate-950 border border-slate-800">
         <div>
