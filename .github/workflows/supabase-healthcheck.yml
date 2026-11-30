@@ -2,26 +2,31 @@ name: Supabase Database Health Check
 
 on:
   schedule:
-    # Runs twice a week (Monday & Thursday at 14:15 UTC) to verify DB responsiveness
-    - cron: "15 14 * * 1,4"
-  workflow_dispatch: # Allows manual 1-click testing in the Actions tab
+    # Runs every 2 days at 12:00 UTC (7:00 AM EST)
+    - cron: "0 12 */2 * *"
+  workflow_dispatch:
 
 jobs:
   healthcheck:
     runs-on: ubuntu-latest
     steps:
-      - name: Check Supabase PostgREST endpoint
+      - name: Ping Supabase Postgres RPC
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
+          CLEAN_URL="${SUPABASE_URL%/}"
           STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            "${{ secrets.SUPABASE_URL }}/rest/v1/projects?select=id&limit=1" \
-            -H "apikey: ${{ secrets.SUPABASE_ANON_KEY }}" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_ANON_KEY }}")
+            -X POST "${CLEAN_URL}/rest/v1/rpc/keep_alive" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+            -H "Content-Type: application/json")
 
-          echo "Supabase PostgREST HTTP Status: $STATUS"
+          echo "Supabase RPC HTTP Status: $STATUS"
 
           if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
-            echo "Database health check passed."
+            echo "Database keep-alive succeeded."
           else
-            echo "Database health check failed with status $STATUS"
+            echo "Database keep-alive failed with status $STATUS"
             exit 1
           fi
