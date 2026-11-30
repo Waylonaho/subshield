@@ -1424,18 +1424,47 @@ export async function POST(req: Request) {
       );
     }
 
-    // 2. Verify active Pro subscription status in Supabase
-    const { data: profile } = await supabaseAdmin
-      .from("profiles")
-      .select("subscription_status, is_pro, plan")
-      .eq("id", user.id)
-      .maybeSingle();
+    // 2. Check existing `subscriptions` table by user email AND `profiles` table by user id
+    let isPaidPro = false;
 
-    const isPaidPro =
-      profile?.is_pro === true ||
-      profile?.subscription_status === "active" ||
-      profile?.subscription_status === "trialing" ||
-      profile?.plan === "pro";
+    if (user.email) {
+      const { data: subRow } = await supabaseAdmin
+        .from("subscriptions")
+        .select("*")
+        .ilike("email", user.email)
+        .maybeSingle();
+
+      if (subRow) {
+        const statusVal = String(
+          subRow.status || subRow.subscription_status || "active"
+        ).toLowerCase();
+        if (
+          statusVal === "active" ||
+          statusVal === "trialing" ||
+          subRow.active === true ||
+          subRow.is_active === true
+        ) {
+          isPaidPro = true;
+        }
+      }
+    }
+
+    if (!isPaidPro) {
+      const { data: profile } = await supabaseAdmin
+        .from("profiles")
+        .select("subscription_status, is_pro, plan")
+        .eq("id", user.id)
+        .maybeSingle();
+
+      if (
+        profile?.is_pro === true ||
+        profile?.subscription_status === "active" ||
+        profile?.subscription_status === "trialing" ||
+        profile?.plan === "pro"
+      ) {
+        isPaidPro = true;
+      }
+    }
 
     if (!isPaidPro) {
       return NextResponse.json(
