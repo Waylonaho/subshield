@@ -106,6 +106,11 @@ export default function LienWaiverGenerator() {
   const [exceptions, setExceptions] = useState<string>("Unbilled change orders and retainage");
   const [legalAccepted, setLegalAccepted] = useState<boolean>(false);
 
+  // Email delivery state
+  const [recipientEmail, setRecipientEmail] = useState<string>("");
+  const [sendingEmail, setSendingEmail] = useState<boolean>(false);
+  const [emailStatus, setEmailStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
   const states = Object.values(STATE_LIEN_RULES).sort((a, b) =>
     a.name.localeCompare(b.name)
   );
@@ -128,6 +133,50 @@ export default function LienWaiverGenerator() {
       return;
     }
     window.print();
+  };
+
+  const handleEmailCopy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailStatus(null);
+    if (!recipientEmail.includes("@")) {
+      setEmailStatus({ ok: false, msg: "Enter a valid email address." });
+      return;
+    }
+    setSendingEmail(true);
+    try {
+      const res = await fetch("/api/send-document-copy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: recipientEmail,
+          documentType: waiverTitleMap[waiverType],
+          stateCode: selectedState.code,
+          stateName: selectedState.name,
+          claimantName,
+          counterpartyName: customerName,
+          projectLocation,
+          amount: paymentAmount,
+          referenceDate: throughDate,
+          filingWindowDays: selectedState.lienFilingDays,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setEmailStatus({ ok: false, msg: data.error || "Could not send email." });
+      } else {
+        setEmailStatus({
+          ok: true,
+          msg: data.cutoffDate
+            ? `Sent! Your estimated ${selectedState.code} lien cutoff (${data.cutoffDate}) is included in your email.`
+            : "Sent! Check your inbox for your saved waiver record.",
+        });
+        setRecipientEmail("");
+      }
+    } catch {
+      setEmailStatus({ ok: false, msg: "Network error sending email." });
+    } finally {
+      setSendingEmail(false);
+    }
   };
 
   return (
@@ -164,7 +213,6 @@ export default function LienWaiverGenerator() {
           </p>
         </div>
 
-        {/* Conditional vs. Unconditional Safety Warning */}
         {isUnconditional ? (
           <div className="p-4 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs sm:text-sm print:hidden">
             <strong>⚠️ CRITICAL WARNING:</strong> You selected an <strong>UNCONDITIONAL</strong> waiver. Never sign or deliver an unconditional lien waiver until the check has physically cleared your bank account. If the check bounces, you may still forfeit your mechanics lien rights.
@@ -175,7 +223,6 @@ export default function LienWaiverGenerator() {
           </div>
         )}
 
-        {/* Dynamic 12-State Statutory Form Alert */}
         {statutoryRule && (
           <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-500/50 text-amber-200 text-xs sm:text-sm print:hidden space-y-1">
             <div className="font-extrabold uppercase tracking-wider text-amber-400">
@@ -315,7 +362,6 @@ export default function LienWaiverGenerator() {
               </div>
             )}
 
-            {/* Active Clickwrap UPL Acknowledgment */}
             <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -340,6 +386,42 @@ export default function LienWaiverGenerator() {
             >
               Print / Save Waiver as PDF
             </button>
+
+            {/* Free Email Copy + Cutoff Date Capture */}
+            <form
+              onSubmit={handleEmailCopy}
+              className="pt-4 border-t border-slate-800 space-y-2.5"
+            >
+              <label className="block text-xs font-bold text-slate-200">
+                Email Me a Record + {selectedState.code} Lien Cutoff Date (Free)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="email"
+                  required
+                  placeholder="you@company.com"
+                  value={recipientEmail}
+                  onChange={(e) => setRecipientEmail(e.target.value)}
+                  className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="submit"
+                  disabled={sendingEmail}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs transition cursor-pointer disabled:opacity-50"
+                >
+                  {sendingEmail ? "Sending..." : "Email Copy"}
+                </button>
+              </div>
+              {emailStatus && (
+                <p
+                  className={`text-xs ${
+                    emailStatus.ok ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {emailStatus.msg}
+                </p>
+              )}
+            </form>
           </div>
 
           {/* Live Document Preview (7 cols) */}
@@ -409,7 +491,6 @@ export default function LienWaiverGenerator() {
               </div>
             </div>
 
-            {/* Panic-Moment Interception Box */}
             <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/30 border border-amber-500/40 rounded-xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5 print:hidden">
               <div className="space-y-1.5">
                 <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">
@@ -432,7 +513,6 @@ export default function LienWaiverGenerator() {
           </div>
         </div>
 
-        {/* Back-Office Lien & Document Processing Supplies */}
         <AffiliateGearSection context="lien_office" />
       </main>
     </div>
