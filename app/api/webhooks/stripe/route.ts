@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL),
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
@@ -41,7 +42,8 @@ async function syncAccess(opts: { email?: string | null; stripeCustomerId?: stri
   const now = new Date().toISOString();
   const email = opts.email?.toLowerCase().trim() || null;
   if (email) {
-    await supabaseAdmin.from("subscriptions").upsert({ email, stripe_customer_id: opts.stripeCustomerId || null, status: opts.statusLabel, updated_at: now }, { onConflict: "email" });
+    const { error: subErr } = await supabaseAdmin.from("subscriptions").upsert({ email, stripe_customer_id: opts.stripeCustomerId || null, status: opts.statusLabel, updated_at: now }, { onConflict: "email" });
+    if (subErr) throw new Error(`subscriptions upsert failed: ${subErr.message}`);
   } else if (opts.stripeCustomerId) {
     await supabaseAdmin.from("subscriptions").update({ status: opts.statusLabel, updated_at: now }).eq("stripe_customer_id", opts.stripeCustomerId);
   }
@@ -56,12 +58,12 @@ async function syncAccess(opts: { email?: string | null; stripeCustomerId?: stri
   if (opts.stripeSubscriptionId) patch.stripe_subscription_id = opts.stripeSubscriptionId;
   if (opts.plan) patch.plan = opts.plan;
   if (profiles && profiles.length > 0) {
-    for (const p of profiles) await supabaseAdmin.from("profiles").update(patch).eq("id", p.id);
+    for (const p of profiles) { const { error: profErr } = await supabaseAdmin.from("profiles").update(patch).eq("id", p.id); if (profErr) throw new Error(`profiles update failed: ${profErr.message}`); }
     return;
   }
   if (email && opts.stripeCustomerId) {
     const { data: byEmail } = await supabaseAdmin.from("profiles").select("id").ilike("email", email).limit(5);
-    if (byEmail) for (const p of byEmail) await supabaseAdmin.from("profiles").update(patch).eq("id", p.id);
+    if (byEmail) for (const p of byEmail) { const { error: profErr2 } = await supabaseAdmin.from("profiles").update(patch).eq("id", p.id); if (profErr2) throw new Error(`profiles update (by email) failed: ${profErr2.message}`); }
   }
 }
 
