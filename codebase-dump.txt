@@ -1459,6 +1459,7 @@ export default function AboutPage() {
 --- START FILE: app/api/analyze-contract/route.ts ---
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 // gemini-2.5-flash is deprecated by Google and auto-routes to gemini-3.5-flash-lite.
 // Use the current stable free-tier model directly (free of charge on the Free tier).
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
@@ -1473,7 +1474,7 @@ export async function POST(req: Request) {
     }
 
     const token = authHeader.replace("Bearer ", "").trim();
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseUrl = normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
     const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
     const geminiApiKey = process.env.GEMINI_API_KEY;
 
@@ -1619,6 +1620,7 @@ ${trimmedClause}
 --- START FILE: app/api/billing/portal/route.ts ---
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 
 export async function POST(req: NextRequest) {
   try {
@@ -1632,7 +1634,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseUrl = normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
     const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
     const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
     const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
@@ -1732,10 +1734,11 @@ export async function POST(req: NextRequest) {
 --- START FILE: app/api/cron/deadline-alerts/route.ts ---
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 import { Resend } from "resend";
 
 const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL),
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
@@ -1816,6 +1819,7 @@ export async function GET(req: Request) {
 --- START FILE: app/api/cron/lead-nurture/route.ts ---
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 import { Resend } from "resend";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
@@ -1824,7 +1828,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL),
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 const resend = new Resend(process.env.RESEND_API_KEY);
@@ -2062,6 +2066,7 @@ export async function POST(req: Request) {
 --- START FILE: app/api/send-document-copy/route.ts ---
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 
 export async function POST(req: Request) {
   try {
@@ -2106,7 +2111,7 @@ export async function POST(req: Request) {
     }
 
     // Best-effort lead capture in Supabase (optional table: lead_reminders)
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseUrl = normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
     const supabaseServiceKey =
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -2204,12 +2209,13 @@ export async function POST(req: Request) {
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL),
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
@@ -2244,7 +2250,8 @@ async function syncAccess(opts: { email?: string | null; stripeCustomerId?: stri
   const now = new Date().toISOString();
   const email = opts.email?.toLowerCase().trim() || null;
   if (email) {
-    await supabaseAdmin.from("subscriptions").upsert({ email, stripe_customer_id: opts.stripeCustomerId || null, status: opts.statusLabel, updated_at: now }, { onConflict: "email" });
+    const { error: subErr } = await supabaseAdmin.from("subscriptions").upsert({ email, stripe_customer_id: opts.stripeCustomerId || null, status: opts.statusLabel, updated_at: now }, { onConflict: "email" });
+    if (subErr) throw new Error(`subscriptions upsert failed: ${subErr.message}`);
   } else if (opts.stripeCustomerId) {
     await supabaseAdmin.from("subscriptions").update({ status: opts.statusLabel, updated_at: now }).eq("stripe_customer_id", opts.stripeCustomerId);
   }
@@ -2259,12 +2266,12 @@ async function syncAccess(opts: { email?: string | null; stripeCustomerId?: stri
   if (opts.stripeSubscriptionId) patch.stripe_subscription_id = opts.stripeSubscriptionId;
   if (opts.plan) patch.plan = opts.plan;
   if (profiles && profiles.length > 0) {
-    for (const p of profiles) await supabaseAdmin.from("profiles").update(patch).eq("id", p.id);
+    for (const p of profiles) { const { error: profErr } = await supabaseAdmin.from("profiles").update(patch).eq("id", p.id); if (profErr) throw new Error(`profiles update failed: ${profErr.message}`); }
     return;
   }
   if (email && opts.stripeCustomerId) {
     const { data: byEmail } = await supabaseAdmin.from("profiles").select("id").ilike("email", email).limit(5);
-    if (byEmail) for (const p of byEmail) await supabaseAdmin.from("profiles").update(patch).eq("id", p.id);
+    if (byEmail) for (const p of byEmail) { const { error: profErr2 } = await supabaseAdmin.from("profiles").update(patch).eq("id", p.id); if (profErr2) throw new Error(`profiles update (by email) failed: ${profErr2.message}`); }
   }
 }
 
@@ -10328,7 +10335,18 @@ export const STATE_LIEN_RULES: Record<string, StateLienRule> = {
 --- START FILE: lib/supabaseClient.ts ---
 import { createClient } from "@supabase/supabase-js";
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+/**
+ * Normalize the Supabase project URL.
+ * The dashboard URL is often copied as `https://<ref>.supabase.co/rest/v1/`,
+ * but supabase-js expects the bare project origin `https://<ref>.supabase.co`.
+ * Passing the `/rest/v1/` form makes auth/REST calls fail server-side.
+ */
+export function normalizeSupabaseUrl(raw?: string | null): string {
+  if (!raw) return "";
+  return raw.trim().replace(/\/rest\/v1\/?$/, "").replace(/\/+$/, "");
+}
+
+const supabaseUrl = normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
