@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
-// gemini-2.5-flash is deprecated by Google and auto-routes to gemini-3.5-flash-lite.
-// Use the current stable free-tier model directly (free of charge on the Free tier).
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+// Fixed to the owner-approved free-tier-eligible model. Actual charges depend
+// on the Google project's billing tier and usage; model choice alone cannot
+// enforce a zero-cost account.
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 export async function POST(req: Request) {
   try {
     const authHeader = req.headers.get("authorization");
