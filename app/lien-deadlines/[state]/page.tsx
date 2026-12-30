@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { STATE_LIEN_RULES, StateLienRule } from "@/lib/statutoryRules";
 import StateLienCalculator from "@/components/StateLienCalculator";
 import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
+import SiteHeader from "@/components/SiteHeader";
 
 function slugifyState(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
@@ -120,27 +121,7 @@ export default async function StateLienDeadlinePage({
         dangerouslySetInnerHTML={{ __html: JSON.stringify(faqSchema) }}
       />
 
-      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50">
-        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-          <Link href="/" className="font-extrabold text-xl tracking-tight text-white">
-            Sub<span className="text-amber-500">Shield</span>HQ
-          </Link>
-          <div className="flex items-center gap-4 text-xs">
-            <Link
-              href={`/notices/${stateSlug}-preliminary-notice`}
-              className="text-slate-300 hover:text-white transition hidden sm:inline"
-            >
-              {rule.code} Preliminary Notice Guide
-            </Link>
-            <Link
-              href="/"
-              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold transition"
-            >
-              Bid Estimator
-            </Link>
-          </div>
-        </div>
-      </header>
+      <SiteHeader />
 
       <main className="max-w-6xl mx-auto px-4 py-12 flex-1 w-full space-y-12">
         <div className="space-y-3">
@@ -162,6 +143,21 @@ export default async function StateLienDeadlinePage({
         </div>
 
         <StateLienCalculator rule={rule} />
+
+        {/* Contextual next-step tools for this state */}
+        <section aria-label={`Next steps for ${rule.name} jobs`} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            { href: `/tools/lien-waiver-generator/${stateSlug}`, title: `${rule.name} Lien Waiver`, body: "Conditional vs. final — except retainage until funds clear." },
+            { href: "/tools/notice-of-intent-to-lien", title: "Notice of Intent Letter", body: `Serve notice inside the ${rule.lienFilingDays}-day window.` },
+            { href: "/tools/retainage-release-letter", title: "Retainage Release Letter", body: "Demand the 5–10% held back after substantial completion." },
+            { href: "/tools/pay-if-paid-checker", title: "Pay-If-Paid Checker", body: "Screen the payment clause before it screens you." },
+          ].map((c) => (
+            <Link key={c.href} href={c.href} className="group bg-slate-900 border border-slate-800 hover:border-amber-500/50 rounded-xl p-4 transition">
+              <div className="text-sm font-bold text-white group-hover:text-amber-400">{c.title} →</div>
+              <p className="text-xs text-slate-400 mt-1 leading-relaxed">{c.body}</p>
+            </Link>
+          ))}
+        </section>
 
         {/* Statutory Breakdown & FAQ */}
         <section className="grid grid-cols-1 md:grid-cols-2 gap-8 pt-4">

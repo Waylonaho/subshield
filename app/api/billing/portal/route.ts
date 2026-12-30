@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const PRODUCTION_RETURN_URL = "https://www.subshieldhq.com/dashboard";
+
 export async function POST(req: NextRequest) {
   try {
     const authHeader = req.headers.get("authorization");
@@ -47,15 +52,27 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Fetch Stripe customer ID via service role
+    // Fetch Stripe customer ID via service role (subscriptions row, then profiles fallback)
     const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-    const { data: subRecord, error: subError } = await supabaseAdmin
+    let stripeCustomerId: string | null = null;
+
+    const { data: subRecord } = await supabaseAdmin
       .from("subscriptions")
       .select("stripe_customer_id")
       .eq("email", user.email.toLowerCase())
       .maybeSingle();
+    stripeCustomerId = subRecord?.stripe_customer_id ?? null;
 
-    if (subError || !subRecord?.stripe_customer_id) {
+    if (!stripeCustomerId) {
+      const { data: profile } = await supabaseAdmin
+        .from("profiles")
+        .select("stripe_customer_id")
+        .eq("id", user.id)
+        .maybeSingle();
+      stripeCustomerId = profile?.stripe_customer_id ?? null;
+    }
+
+    if (!stripeCustomerId) {
       return NextResponse.json(
         {
           error:
@@ -65,13 +82,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const origin =
-      req.headers.get("origin") || "https://www.subshieldhq.com";
-
-    // Create Stripe Billing Portal session via direct REST API call
+    // Hardened: fixed production return URL. Never trust the request Origin.
     const formBody = new URLSearchParams({
-      customer: subRecord.stripe_customer_id,
-      return_url: `${origin}/dashboard`,
+      customer: stripeCustomerId,
+      return_url: PRODUCTION_RETURN_URL,
     });
 
     const stripeRes = await fetch(

@@ -1,35 +1,54 @@
 import { NextResponse } from "next/server";
 import { Resend } from "resend";
+import { normalizeEmail, bounded, rateLimited, clientIp } from "@/lib/emailSafety";
+import { STRIPE_PRO_MONTHLY_URL } from "@/lib/billing";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+// Lazy Resend client: constructor throws without a key at build-time collection.
+let _resend: Resend | null = null;
+function resendClient(): Resend {
+  if (!_resend) _resend = new Resend(process.env.RESEND_API_KEY || "re_placeholder_build_only");
+  return _resend;
+}
 
 const GOOGLE_SHEET_COPY_URL =
   "https://docs.google.com/spreadsheets/d/1GQXyl4rZxR4d35F9_qIzY88m02GCoZ9K4pTNqPEEwGw/copy";
 
-const STRIPE_PRO_URL =
-  "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
-
 export async function POST(req: Request) {
   try {
-    const { email } = await req.json();
-
-    if (!email || !email.includes("@")) {
-      return NextResponse.json(
-        { error: "Valid email required" },
-        { status: 400 }
-      );
+    if (rateLimited(`leads:${clientIp(req)}`, 5, 10 * 60 * 1000)) {
+      return NextResponse.json({ error: "Too many requests. Please wait a few minutes." }, { status: 429 });
     }
 
-    // 1. Sends lead alert to you
-    await resend.emails.send({
+    const body = await req.json().catch(() => null);
+    const email = normalizeEmail(body?.email);
+    if (!email) {
+      return NextResponse.json({ error: "Valid email required" }, { status: 400 });
+    }
+    if (rateLimited(`leads-email:${email}`, 3, 10 * 60 * 1000)) {
+      return NextResponse.json({ error: "Too many requests for this email." }, { status: 429 });
+    }
+
+    // Optional UTM capture (bounded; stored by lead pipeline where present).
+    const utm = {
+      source: bounded(body?.utm_source, 80),
+      medium: bounded(body?.utm_medium, 80),
+      campaign: bounded(body?.utm_campaign, 120),
+    };
+
+    const alert = await resendClient().emails.send({
       from: "SubShield Leads <leads@subshieldhq.com>",
       to: process.env.MY_EMAIL || "waylonaho@gmail.com",
-      subject: "🚨 New SubShieldHQ Contractor Lead!",
-      text: `A contractor just downloaded your SubShield Bid Estimator Template:\n\nEmail: ${email}`,
+      subject: "New SubShieldHQ Contractor Lead",
+      text: `A contractor just downloaded your SubShield Bid Estimator Template:\n\nEmail: ${email}\nUTM: ${utm.source || "-"} / ${utm.medium || "-"} / ${utm.campaign || "-"}`,
     });
+    if (alert.error) {
+      console.error("[leads] owner alert failed:", (alert.error as any).message || alert.error);
+    }
 
-    // 2. Sends the real Google Sheet copy link + Pro upgrade upsell to the contractor
-    await resend.emails.send({
+    const delivery = await resendClient().emails.send({
       from: "SubShieldHQ <templates@subshieldhq.com>",
       to: email,
       subject: "Your Free Subcontractor Bid & Labor Burden Template",
@@ -58,18 +77,26 @@ export async function POST(req: Request) {
               Protecting Active Commercial Receivables?
             </p>
             <p style="margin: 0 0 12px 0; font-size: 13px; color: #475569; line-height: 1.5;">
-              Never forfeit an unpaid invoice over a missed preliminary notice window. Track up to 30 jobs across all 50 states with automated SMS &amp; email statutory alarms.
+              Never forfeit an unpaid invoice over a missed preliminary notice window. Track up to 30 jobs across all 50 states with automated email statutory alarms.
             </p>
-            <a href="${STRIPE_PRO_URL}" style="color: #d97706; font-weight: bold; font-size: 13px; text-decoration: none;">
+            <a href="${STRIPE_PRO_MONTHLY_URL}" style="color: #d97706; font-weight: bold; font-size: 13px; text-decoration: none;">
               Activate SubShield Pro Alerts ($19/mo) →
             </a>
           </div>
+          <p style="font-size: 11px; color: #64748b; margin-top: 16px;">
+            Informational self-help only; not legal advice. Reply to support@subshieldhq.com with questions.
+          </p>
         </div>
       `,
     });
+    if (delivery.error) {
+      console.error("[leads] template delivery failed:", (delivery.error as any).message || delivery.error);
+      return NextResponse.json({ error: "Failed to send" }, { status: 502 });
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    console.error("[leads] unexpected:", error);
     return NextResponse.json({ error: "Failed to send" }, { status: 500 });
   }
 }

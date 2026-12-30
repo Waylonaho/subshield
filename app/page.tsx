@@ -6,6 +6,7 @@ import { STATE_LIEN_RULES as statutoryRules, StateLienRule } from "@/lib/statuto
 import { TRADE_PROFILES } from "@/lib/tradeProfiles";
 import { generateIcsFile as generateIcsContent } from "@/lib/generateIcs";
 import AffiliateGearSection from "@/components/AffiliateGearSection";
+import SiteHeader from "@/components/SiteHeader";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 const STORAGE_KEY = "subshield_company_rates_v1";
@@ -175,57 +176,7 @@ export default function Home() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
       {/* --- HEADER --- */}
-      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Link href="/" className="font-extrabold text-xl tracking-tight text-white">
-              Sub<span className="text-amber-500">Shield</span>HQ
-            </Link>
-            <span className="hidden sm:inline-block text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">
-              50-State Edition
-            </span>
-          </div>
-
-          <nav className="flex items-center gap-3 sm:gap-5">
-            <a
-              href="#bid-calculator"
-              className="hidden sm:inline text-xs sm:text-sm font-medium text-slate-300 hover:text-white transition"
-            >
-              Bid Estimator
-            </a>
-            <a
-              href="#deadline-calculator"
-              className="hidden sm:inline text-xs sm:text-sm font-medium text-slate-300 hover:text-white transition"
-            >
-              Lien Deadlines
-            </a>
-            <Link
-              href="/tools/lien-waiver-generator"
-              className="hidden md:inline text-sm font-medium text-slate-300 hover:text-white transition"
-            >
-              Lien Waivers
-            </Link>
-            <Link
-              href="/tools/notice-of-intent-to-lien"
-              className="hidden lg:inline text-sm font-medium text-slate-300 hover:text-white transition"
-            >
-              Notice of Intent
-            </Link>
-            <Link
-              href="/dashboard"
-              className="text-xs sm:text-sm font-semibold text-slate-200 hover:text-amber-400 transition"
-            >
-              Member Login
-            </Link>
-            <button
-              onClick={handleProUpgrade}
-              className="text-xs font-bold px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 transition cursor-pointer"
-            >
-              Pro Alerts ($19/mo)
-            </button>
-          </nav>
-        </div>
-      </header>
+      <SiteHeader />
 
       {/* --- HERO SECTION --- */}
       <section className="py-16 md:py-20 border-b border-slate-800/80 bg-gradient-to-b from-slate-900 to-slate-950">

@@ -64,10 +64,13 @@ export default function TermsOfServicePage() {
             3. SubShield Pro Subscription, Auto-Renewal &amp; Cancellation
           </h2>
           <p>
-            SubShield Pro is billed as a recurring monthly subscription at <strong>$19.00 USD per month</strong> (plus applicable taxes, if any) until canceled. By subscribing, you authorize our payment processor, Stripe, to charge your designated payment method on a recurring monthly basis.
+            SubShield Pro is offered in two recurring plans, billed by Stripe: <strong>Monthly at $19.00 USD per month</strong> and <strong>Annual at $179.00 USD per year</strong> (in each case plus applicable taxes, if any), until canceled. The annual plan renews once per year at the then-current annual price unless canceled before renewal. By subscribing, you authorize Stripe to charge your designated payment method on the recurring basis for the plan you select.
           </p>
           <p>
-            <strong>One-Click Cancellation:</strong> You may cancel your subscription at any time with zero cancellation fees by logging into your <Link href="/dashboard" className="text-amber-400 underline">Member Dashboard</Link> and clicking <em>&ldquo;Manage Billing / Cancel&rdquo;</em> to open the Stripe Customer Portal, or by emailing <a href="mailto:support@subshieldhq.com" className="text-amber-400 underline">support@subshieldhq.com</a> at least 24 hours prior to your next billing date. Upon cancellation, your Pro access continues through the end of the current paid billing period. Payments are non-refundable for partial billing months.
+            <strong>One-Click Cancellation:</strong> You may cancel your subscription at any time with zero cancellation fees by logging into your <Link href="/dashboard" className="text-amber-400 underline">Member Dashboard</Link> and clicking <em>&ldquo;Manage Billing / Cancel&rdquo;</em> to open the Stripe Customer Portal, or by emailing <a href="mailto:support@subshieldhq.com" className="text-amber-400 underline">support@subshieldhq.com</a> at least 24 hours prior to your next billing date. Upon cancellation, your Pro access continues through the end of the current paid billing period (for the annual plan, through the end of the paid annual term). Payments are non-refundable for partial billing periods. If a payment fails, Pro access may be suspended until the balance is cured through the Stripe billing portal.
+          </p>
+          <p>
+            <strong>AI Scanner:</strong> The Pro contract scanner generates informational analysis with an AI model. Output may be incomplete or wrong, is not legal advice, and must be reviewed by a licensed construction attorney before you rely on it or send suggested language to a counterparty. Do not submit privileged, confidential, or personal information to the scanner unless the active service tier has been confirmed as appropriate for that data — see our <Link href="/privacy" className="text-amber-400 underline">Privacy Policy</Link>.
           </p>
         </section>
 

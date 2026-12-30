@@ -4,15 +4,29 @@ import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 import { Resend } from "resend";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
+import { esc, unsubscribeUrl } from "@/lib/emailSafety";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const supabaseAdmin = createClient(
-  normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL),
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
-const resend = new Resend(process.env.RESEND_API_KEY);
+// Lazy admin client: module-load must not throw during `next build`
+// page-data collection when env vars are absent locally.
+let _admin: any = null; // untyped schema (no generated Database types in repo)
+function supabaseAdmin() {
+  if (!_admin) {
+    _admin = createClient(
+      normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL) || "https://placeholder.supabase.co",
+      process.env.SUPABASE_SERVICE_ROLE_KEY || "placeholder-service-key"
+    );
+  }
+  return _admin;
+}
+// Lazy Resend client: constructor throws without a key at build-time collection.
+let _resend: Resend | null = null;
+function resendClient(): Resend {
+  if (!_resend) _resend = new Resend(process.env.RESEND_API_KEY || "re_placeholder_build_only");
+  return _resend;
+}
 
 const FROM = "SubShieldHQ <alerts@subshieldhq.com>";
 const BASE = "https://www.subshieldhq.com";
@@ -44,7 +58,8 @@ function riskTipForState(stateCode: string): string {
   return "Common trap: signing an unconditional waiver (or a final waiver that doesn't except retainage) before the check clears can surrender the very leverage that gets retainage released. Use conditional waivers and list retainage as an exception until funds clear.";
 }
 
-function shell(inner: string): string {
+function shell(inner: string, email: string): string {
+  const unsub = unsubscribeUrl(email);
   return `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a; line-height: 1.6;">
     <div style="background: #0f172a; color: #ffffff; padding: 20px 24px; border-radius: 8px 8px 0 0;">
       <strong style="font-size: 18px;">Sub<span style="color: #f59e0b;">Shield</span>HQ</strong>
@@ -55,9 +70,48 @@ function shell(inner: string): string {
       <p style="font-size: 11px; color: #64748b; margin-top: 24px;">
         Informational self-help only; not legal advice. Verify deadlines and forms against your state's statute and contract, ideally with construction counsel.
         Questions? Reply to support@subshieldhq.com.
+        <br /><a href="${esc(unsub)}" style="color: #64748b; text-decoration: underline;">Unsubscribe from SubShieldHQ email</a>
       </p>
     </div>
   </div>`;
+}
+
+async function isSuppressed(email: string): Promise<boolean> {
+  const { data } = await supabaseAdmin()
+    .from("email_suppressions")
+    .select("email")
+    .eq("email", email)
+    .maybeSingle();
+  return !!data;
+}
+
+/** Claim a durable send slot. Returns true if this run owns the send. */
+async function claimSend(uniqueKey: string, recipient: string, leadId: string | null, step: string): Promise<boolean> {
+  const { error } = await supabaseAdmin().from("email_sends").insert({
+    unique_key: uniqueKey,
+    kind: "nurture",
+    lead_id: leadId,
+    recipient,
+    sequence_step: step,
+    status: "pending",
+  });
+  if (error) {
+    if ((error as any).code === "23505") return false; // already claimed/sent
+    throw new Error(`email_sends claim failed: ${error.message}`);
+  }
+  return true;
+}
+
+async function finishSend(uniqueKey: string, status: "sent" | "failed", resendId: string | null, errMsg: string | null) {
+  await supabaseAdmin()
+    .from("email_sends")
+    .update({
+      status,
+      resend_message_id: resendId,
+      error: errMsg,
+      sent_at: status === "sent" ? new Date().toISOString() : null,
+    })
+    .eq("unique_key", uniqueKey);
 }
 
 export async function GET(req: Request) {
@@ -67,14 +121,15 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  // Fetch recent leads (last 10 days) so Day 0/3/7 windows are covered.
-  const since = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
-  const { data: leads, error } = await supabaseAdmin
+  // Wider lookback with durable ledger: each step sends exactly once, ever.
+  // Day 0 window: age 0-2 (catch-up if Day 0 run missed), Day 3: age 3-6, Day 7: age >=7 (cap 30d).
+  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const { data: leads, error } = await supabaseAdmin()
     .from("lead_reminders")
     .select("*")
     .gte("created_at", since)
     .order("created_at", { ascending: true })
-    .limit(200);
+    .limit(500);
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
@@ -85,73 +140,81 @@ export async function GET(req: Request) {
   let sentDay0 = 0;
   let sentDay3 = 0;
   let sentDay7 = 0;
-  const seen = new Set<string>();
+  let suppressed = 0;
+  let failures = 0;
 
   for (const lead of leads) {
     const email = String(lead.email || "").toLowerCase().trim();
     if (!email.includes("@")) continue;
+    if (lead.unsubscribed_at) continue;
     const stateCode = String(lead.state_code || "SC").toUpperCase();
     const rule = STATE_LIEN_RULES[stateCode];
     const stateName = rule?.name || stateCode;
     const stateSlug = rule ? slugifyState(rule.name) : "south-carolina";
     const age = daysSince(String(lead.created_at || ""));
-    if (age < 0) continue;
+    if (age < 0 || age > 30) continue;
 
-    // Day 7 upgrade pitch (check first so older leads get the final email)
-    if (age >= 7) {
-      const key = `d7:${lead.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const html = shell(`
+    const step = age >= 7 ? "day7" : age >= 3 ? "day3" : "day0";
+    const uniqueKey = `lead:${lead.id}:${step}`;
+
+    try {
+      if (await isSuppressed(email)) {
+        suppressed++;
+        continue;
+      }
+      const claimed = await claimSend(uniqueKey, email, lead.id, step);
+      if (!claimed) continue; // already sent/claimed in a prior run — never duplicate
+
+      let html = "";
+      let subject = "";
+      if (step === "day7") {
+        subject = `Track up to 30 jobs — SubShield Pro ($19/mo or $179/yr)`;
+        html = shell(`
         <h2 style="margin-top: 0;">Track every job's deadlines in one place</h2>
-        <p style="font-size: 14px; color: #334155;">You generated a <strong>${lead.document_type || "document"}</strong> for ${stateName}${lead.project_location ? ` (${lead.project_location})` : ""}. The free tools handle one job at a time — <strong>SubShield Pro</strong> tracks up to <strong>30 active jobs</strong> with automated 14-day, 7-day, and 2-day alerts before preliminary-notice and lien cutoffs, plus the AI GC Subcontract Red-Flag Scanner.</p>
+        <p style="font-size: 14px; color: #334155;">You generated a <strong>${esc(lead.document_type || "document")}</strong> for ${esc(stateName)}${lead.project_location ? ` (${esc(lead.project_location)})` : ""}. The free tools handle one job at a time — <strong>SubShield Pro</strong> tracks up to <strong>30 active jobs</strong> with automated 14-day, 7-day, and 2-day alerts before preliminary-notice and lien cutoffs, plus the AI GC Subcontract Red-Flag Scanner.</p>
         <p style="font-size: 14px; color: #334155;"><a href="${STRIPE_PRO_MONTHLY_URL}" style="color: #d97706; font-weight: bold;">SubShield Pro — $19/month</a> &nbsp;·&nbsp; <a href="${STRIPE_PRO_ANNUAL_URL}" style="color: #d97706; font-weight: bold;">Annual — $179/year (save ~21%)</a></p>
         <p style="font-size: 13px; color: #64748b;">One missed filing window can forfeit 100% of your lien leverage on unpaid retainage. Put the countdown on autopilot.</p>
-      `);
-      const r = await resend.emails.send({
-        from: FROM,
-        to: email,
-        subject: `Track up to 30 jobs — SubShield Pro ($19/mo or $179/yr)`,
-        html,
-      });
-      if (!r.error) sentDay7++;
-    } else if (age >= 3) {
-      const key = `d3:${lead.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const html = shell(`
-        <h2 style="margin-top: 0;">A ${stateName} contract trap worth checking before you sign</h2>
-        <p style="font-size: 14px; color: #334155;">${riskTipForState(stateCode)}</p>
+      `, email);
+      } else if (step === "day3") {
+        subject = `${stateName} pay-if-paid / retainage trap — free clause checker`;
+        html = shell(`
+        <h2 style="margin-top: 0;">A ${esc(stateName)} contract trap worth checking before you sign</h2>
+        <p style="font-size: 14px; color: #334155;">${esc(riskTipForState(stateCode))}</p>
         <p style="font-size: 14px; color: #334155;">Paste one clause into the free checker and see what it flags in plain English: <a href="${BASE}/tools/pay-if-paid-checker" style="color: #d97706; font-weight: bold;">Pay-If-Paid Clause Checker →</a> For a full subcontract scan, Pro unlocks the <a href="${BASE}/tools/contract-red-flag-scanner" style="color: #d97706; font-weight: bold;">AI Contract Red-Flag Scanner</a>.</p>
-      `);
-      const r = await resend.emails.send({
-        from: FROM,
-        to: email,
-        subject: `${stateName} pay-if-paid / retainage trap — free clause checker`,
-        html,
-      });
-      if (!r.error) sentDay3++;
-    } else if (age === 0) {
-      const key = `d0:${lead.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const cutoff = lead.estimated_cutoff_date
-        ? `<p style="font-size: 14px; color: #334155;">Your estimated ${stateCode} lien cutoff from the generator: <strong>${lead.estimated_cutoff_date}</strong>. Double-check the trigger date and county recording rules before relying on it.</p>`
-        : "";
-      const html = shell(`
-        <h2 style="margin-top: 0;">Your ${lead.document_type || "document"} record — ${stateName}</h2>
-        <p style="font-size: 14px; color: #334155;">Thanks for using SubShieldHQ. Here is the ${stateCode} record we saved for you${lead.project_location ? ` — <strong>${lead.project_location}</strong>` : ""}${lead.amount ? ` · $${lead.amount}` : ""}:</p>
+      `, email);
+      } else {
+        subject = `Your ${stateCode} document copy + ${stateName} deadline guide`;
+        const cutoff = lead.estimated_cutoff_date
+          ? `<p style="font-size: 14px; color: #334155;">Your estimated ${esc(stateCode)} lien cutoff from the generator: <strong>${esc(lead.estimated_cutoff_date)}</strong>. Double-check the trigger date and county recording rules before relying on it.</p>`
+          : "";
+        html = shell(`
+        <h2 style="margin-top: 0;">Your ${esc(lead.document_type || "document")} record — ${esc(stateName)}</h2>
+        <p style="font-size: 14px; color: #334155;">Thanks for using SubShieldHQ. Here is the ${esc(stateCode)} record we saved for you${lead.project_location ? ` — <strong>${esc(lead.project_location)}</strong>` : ""}${lead.amount ? ` · $${esc(lead.amount)}` : ""}:</p>
         ${cutoff}
-        <p style="font-size: 14px; color: #334155;">Next step: review your state's deadline guide — <a href="${BASE}/lien-deadlines/${stateSlug}" style="color: #d97706; font-weight: bold;">${stateName} lien deadlines →</a> ${rule ? `( ${rule.lienFilingDays}-day filing window under ${rule.statutoryNoticeName} )` : ""}</p>
+        <p style="font-size: 14px; color: #334155;">Next step: review your state's deadline guide — <a href="${BASE}/lien-deadlines/${stateSlug}" style="color: #d97706; font-weight: bold;">${esc(stateName)} lien deadlines →</a> ${rule ? `( ${rule.lienFilingDays}-day filing window under ${esc(rule.statutoryNoticeName)} )` : ""}</p>
         <p style="font-size: 13px; color: #64748b;">Tip: always use a <em>conditional</em> waiver that excepts retainage and unbilled change orders until payment actually clears.</p>
-      `);
-      const r = await resend.emails.send({
-        from: FROM,
-        to: email,
-        subject: `Your ${stateCode} document copy + ${stateName} deadline guide`,
-        html,
-      });
-      if (!r.error) sentDay0++;
+      `, email);
+      }
+
+      const r = await resendClient().emails.send({ from: FROM, to: email, subject, html });
+      if (r.error) {
+        failures++;
+        await finishSend(uniqueKey, "failed", null, String((r.error as any).message || "resend error"));
+        // Release the claim so a later run can retry a transient failure.
+        await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey);
+      } else {
+        await finishSend(uniqueKey, "sent", (r.data as any)?.id ?? null, null);
+        if (step === "day7") sentDay7++;
+        else if (step === "day3") sentDay3++;
+        else sentDay0++;
+      }
+    } catch (e: any) {
+      failures++;
+      console.error(`[lead-nurture] lead ${lead.id} step ${step} failed:`, e?.message || e);
+      // Claim may exist in pending; release for retry unless already sent.
+      try {
+        await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey).eq("status", "pending");
+      } catch {}
     }
   }
 
@@ -160,6 +223,8 @@ export async function GET(req: Request) {
     sentDay0,
     sentDay3,
     sentDay7,
+    suppressed,
+    failures,
     checked: leads.length,
   });
 }

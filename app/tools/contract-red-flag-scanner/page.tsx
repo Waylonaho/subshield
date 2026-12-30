@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { supabase } from "@/lib/supabaseClient";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
+import { track } from "@/lib/track";
+import SiteHeader from "@/components/SiteHeader";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 
@@ -38,6 +40,10 @@ export default function ContractRedFlagScannerPage() {
       setAccessToken(data.session?.access_token ?? null);
       setCheckingAuth(false);
     });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => {
+      setAccessToken(session?.access_token ?? null);
+    });
+    return () => subscription.unsubscribe();
   }, []);
 
   const handleAnalyze = async (e: React.FormEvent) => {
@@ -45,7 +51,12 @@ export default function ContractRedFlagScannerPage() {
     setErrorMsg(null);
     setScanResult(null);
 
-    if (!accessToken) {
+    // Refresh the session immediately before submitting so long-lived tabs
+    // do not fail with a stale token.
+    const { data: { session } } = await supabase.auth.getSession();
+    const freshToken = session?.access_token ?? accessToken;
+    setAccessToken(freshToken);
+    if (!freshToken) {
       setErrorMsg("Please sign in to your SubShield Pro account first.");
       return;
     }
@@ -56,7 +67,7 @@ export default function ContractRedFlagScannerPage() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${accessToken}`,
+          Authorization: `Bearer ${freshToken}`,
         },
         body: JSON.stringify({ contractText, stateName }),
       });
@@ -64,8 +75,10 @@ export default function ContractRedFlagScannerPage() {
       const data = await res.json();
       if (!res.ok) {
         setErrorMsg(data.error || "Unable to analyze contract clause.");
+        track("scanner_denied", { status: res.status });
       } else {
         setScanResult(data.result);
+        track("scanner_run", { risk: data.result?.overallRisk || "" });
       }
     } catch {
       setErrorMsg("Network error while scanning contract.");
@@ -76,21 +89,7 @@ export default function ContractRedFlagScannerPage() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
-      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50">
-        <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
-          <Link href="/" className="font-extrabold text-xl tracking-tight text-white">
-            Sub<span className="text-amber-500">Shield</span>HQ
-          </Link>
-          <div className="flex items-center gap-4 text-xs">
-            <Link href="/dashboard" className="text-slate-300 hover:text-white transition">
-              Pro Dashboard
-            </Link>
-            <Link href="/tools" className="text-slate-300 hover:text-white transition">
-              All Tools
-            </Link>
-          </div>
-        </div>
-      </header>
+      <SiteHeader proHref="/dashboard" proLabel="Pro Dashboard" />
 
       <main className="max-w-5xl mx-auto px-4 py-10 flex-1 w-full space-y-8">
         <div className="space-y-2">
@@ -160,6 +159,9 @@ export default function ContractRedFlagScannerPage() {
             <label className="block text-xs font-semibold text-slate-300 uppercase mb-1.5">
               Paste Subcontract Clause(s)
             </label>
+            <p className="text-[11px] leading-relaxed text-amber-200/90 bg-amber-950/30 border border-amber-500/30 rounded-lg px-3 py-2 mb-2">
+              Privacy check before you paste: your text is sent to Google Gemini to generate this analysis and is not stored by SubShieldHQ as a scan record. Do not paste privileged, confidential, or personal information unless you have confirmed the active service tier is appropriate for that data. Output is informational only — not legal advice. Have a construction attorney review any clause or redline before you rely on it.
+            </p>
             <textarea
               rows={8}
               value={contractText}

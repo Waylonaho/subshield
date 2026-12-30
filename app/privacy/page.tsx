@@ -55,6 +55,9 @@ export default function PrivacyPolicyPage() {
           <ul className="list-disc pl-5 space-y-1.5 text-slate-300">
             <li><strong>Account &amp; Billing Identifiers:</strong> Email address, Stripe customer ID, and subscription status. Credit card numbers are processed exclusively by Stripe and never touch SubShieldHQ servers.</li>
             <li><strong>Tracked Project Data:</strong> Project names, state jurisdictions, first work dates, last work dates, and calculated statutory reminder timestamps saved inside your authenticated dashboard.</li>
+            <li><strong>Lead &amp; Document-Copy Data:</strong> When you ask us to email you a document summary or template, we store your email address plus the fields you submitted (document type, state, claimant/counterparty names, project location, amount, reference date, and estimated cutoff) in our lead reminder records so we can send your copy and time-limited follow-up reminders. Every reminder email includes a working unsubscribe link, and unsubscribes are honored across all SubShieldHQ email.</li>
+            <li><strong>AI Scanner Submissions:</strong> If you use the Pro contract scanner, the clause text you paste is sent to our AI processor (Google Gemini) to generate the analysis. See Section 3 for the important limits on what you should paste.</li>
+            <li><strong>Usage Events:</strong> We record privacy-respecting first-party events (such as calculator completion, document-copy requests, sign-in link requests, checkout clicks, and scanner runs) with the page path and any UTM campaign parameters from the link you arrived on. We do not store your IP address or device fingerprint in these event records.</li>
           </ul>
         </section>
 
@@ -68,13 +71,17 @@ export default function PrivacyPolicyPage() {
             <li><strong>Supabase Inc.:</strong> Encrypted PostgreSQL database storage and passwordless magic-link authentication with Row Level Security (RLS).</li>
             <li><strong>Stripe Inc.:</strong> PCI-DSS Level 1 payment processing and self-serve subscription billing portal.</li>
             <li><strong>Resend Inc.:</strong> Transactional authentication emails and scheduled lien cutoff alert delivery.</li>
+            <li><strong>Google (Gemini API):</strong> AI analysis for the Pro contract scanner only. Text you paste into the scanner is transmitted to Google to produce your result. Do not paste confidential, privileged, or personal information into the scanner unless you have confirmed with us which Gemini service tier is active — unpaid/free-tier AI services may use submitted content to improve the service and may be human-reviewed under Google&apos;s terms.</li>
           </ul>
+          <p>
+            Partner and affiliate links may set their own cookies when you leave SubShieldHQ. See our <Link href="/affiliate-disclosure" className="text-amber-400 underline">Affiliate Disclosure</Link> for how commissions work. We do not set advertising cookies ourselves.
+          </p>
         </section>
 
         <section className="space-y-3">
           <h2 className="text-lg font-bold text-white">4. Data Retention &amp; Deletion Requests</h2>
           <p>
-            You may delete tracked projects directly inside your Member Dashboard at any time. To request permanent deletion of your account record, email <a href="mailto:support@subshieldhq.com" className="text-amber-400 underline">support@subshieldhq.com</a> from your registered email address and we will purge your account data within 7 business days.
+            You may delete tracked projects directly inside your Member Dashboard at any time. Lead reminder records are retained only while follow-up reminders are relevant and are removed on request. To request permanent deletion of your account record or lead data, email <a href="mailto:support@subshieldhq.com" className="text-amber-400 underline">support@subshieldhq.com</a> from your registered email address and we will purge your account data within 7 business days. Unsubscribing stops email but does not by itself delete your account record.
           </p>
         </section>
       </main>

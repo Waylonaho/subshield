@@ -5,6 +5,8 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabaseClient";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import type { User } from "@supabase/supabase-js";
+import { track } from "@/lib/track";
+import SiteHeader from "@/components/SiteHeader";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 const STRIPE_PRO_ANNUAL_URL = "https://buy.stripe.com/28EcN54xH2oBddy3pL2VG03";
@@ -40,6 +42,10 @@ export default function ProDashboardPage() {
   const [magicLinkSent, setMagicLinkSent] = useState(false);
 
   const [isPro, setIsPro] = useState(false);
+  const [planLabel, setPlanLabel] = useState<string | null>(null);
+  const [subStatus, setSubStatus] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [projects, setProjects] = useState<TrackedProject[]>([]);
   const [savingProject, setSavingProject] = useState(false);
   const [openingPortal, setOpeningPortal] = useState(false);
@@ -77,17 +83,34 @@ export default function ProDashboardPage() {
     if (!user?.email) return;
 
     const loadAccountData = async () => {
-      const { data: sub } = await supabase
-        .from("subscriptions")
-        .select("status")
-        .eq("email", user.email!.toLowerCase())
-        .maybeSingle();
+      // Mirror the server entitlement policy: subscriptions status, with
+      // profiles as a secondary signal. past_due/canceled are never Pro.
+      const [{ data: sub }, { data: profile }] = await Promise.all([
+        supabase
+          .from("subscriptions")
+          .select("status")
+          .eq("email", user.email!.toLowerCase())
+          .maybeSingle(),
+        supabase
+          .from("profiles")
+          .select("is_pro, subscription_status, plan")
+          .eq("id", user.id)
+          .maybeSingle(),
+      ]);
 
-      setIsPro(sub?.status === "active");
+      const subStatusVal = (sub?.status || "").toLowerCase();
+      const profStatus = ((profile as any)?.subscription_status || "").toLowerCase();
+      const entitled =
+        subStatusVal === "active" || subStatusVal === "trialing" ||
+        (((profile as any)?.is_pro === true) && (profStatus === "active" || profStatus === "trialing"));
+      setIsPro(entitled);
+      setSubStatus(subStatusVal || profStatus || null);
+      setPlanLabel(((profile as any)?.plan as string) || null);
 
       const { data: userProjects } = await supabase
         .from("projects")
         .select("*")
+        .eq("user_id", user.id)
         .order("lien_deadline", { ascending: true });
 
       if (userProjects) setProjects(userProjects);
@@ -108,6 +131,7 @@ export default function ProDashboardPage() {
       alert(error.message);
     } else {
       setMagicLinkSent(true);
+      track("magic_link_sent");
     }
   };
 
@@ -138,6 +162,7 @@ export default function ProDashboardPage() {
         return;
       }
 
+      track("portal_opened");
       window.location.href = data.url;
     } catch {
       alert("Network error opening billing portal. Please try again.");
@@ -147,9 +172,24 @@ export default function ProDashboardPage() {
 
   const handleAddProject = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (!user || !user.email) return;
+    // Server/RLS enforces this too (see supabase/migrations); check here for instant feedback.
+    if (!isPro) {
+      setFormError("Free Preview accounts cannot save tracked jobs. Activate Pro to save up to 30 jobs with automated alerts — or keep using the free calculators and generators without an account.");
+      return;
+    }
     if (projects.length >= 30) {
-      alert("Pro accounts support up to 30 active projects.");
+      setFormError("Pro accounts support up to 30 active projects. Remove a finished job to add another.");
+      return;
+    }
+    const cleanName = projectName.trim().replace(/\s+/g, " ").slice(0, 120);
+    if (!cleanName) {
+      setFormError("Enter a project or GC name so your alerts are recognizable.");
+      return;
+    }
+    if (firstWorkDate && lastWorkDate && firstWorkDate > lastWorkDate) {
+      setFormError("First work date cannot be after the last work date. Check the dates and try again.");
       return;
     }
 
@@ -178,7 +218,7 @@ export default function ProDashboardPage() {
       .insert({
         user_id: user.id,
         user_email: user.email.toLowerCase(),
-        project_name: projectName.trim(),
+        project_name: cleanName,
         state_code: stateCode,
         first_work_date: firstWorkDate || null,
         last_work_date: lastWorkDate,
@@ -190,7 +230,9 @@ export default function ProDashboardPage() {
 
     setSavingProject(false);
     if (error) {
-      alert(error.message);
+      setFormError(error.message.includes("row-level security") || error.message.toLowerCase().includes("policy")
+        ? "This save was blocked by account permissions. Confirm you are signed in with your Pro email, then try again."
+        : error.message);
     } else if (data) {
       setProjects((prev) =>
         [...prev, data].sort((a, b) =>
@@ -204,7 +246,12 @@ export default function ProDashboardPage() {
   };
 
   const handleDeleteProject = async (id: string) => {
-    await supabase.from("projects").delete().eq("id", id);
+    const { error } = await supabase.from("projects").delete().eq("id", id).eq("user_id", user!.id);
+    setPendingDeleteId(null);
+    if (error) {
+      alert(`Could not remove job: ${error.message}`);
+      return;
+    }
     setProjects((prev) => prev.filter((p) => p.id !== id));
   };
 
@@ -226,37 +273,17 @@ export default function ProDashboardPage() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
-      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50">
-        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-          <Link href="/" className="font-extrabold text-xl tracking-tight text-white">
-            Sub<span className="text-amber-500">Shield</span>HQ
-          </Link>
-          <div className="flex items-center gap-3 sm:gap-4 text-xs">
-            <Link href="/" className="text-slate-300 hover:text-white hidden sm:inline">
-              Calculators
-            </Link>
-            {user && isPro && (
-              <button
-                type="button"
-                onClick={handleManageBilling}
-                disabled={openingPortal}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-semibold transition cursor-pointer disabled:opacity-50"
-              >
-                {openingPortal ? "Opening..." : "Manage Billing / Cancel"}
-              </button>
-            )}
-            {user && (
-              <button
-                type="button"
-                onClick={() => supabase.auth.signOut()}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer"
-              >
-                Sign Out
-              </button>
-            )}
-          </div>
+      <SiteHeader proHref="/dashboard" proLabel={user ? "Sign Out" : "Member Login"} showProButton={false} />
+      {user && (
+        <div className="max-w-6xl mx-auto px-4 pt-3 flex items-center gap-2 text-xs">
+          <button type="button" onClick={() => supabase.auth.signOut()} className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">Sign Out</button>
+          {isPro && (
+            <button type="button" onClick={handleManageBilling} disabled={openingPortal} className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-semibold cursor-pointer disabled:opacity-50">
+              {openingPortal ? "Opening..." : "Manage Billing / Cancel"}
+            </button>
+          )}
         </div>
-      </header>
+      )}
 
       <main className="max-w-5xl mx-auto px-4 py-12 flex-1 w-full">
         {!user ? (
@@ -268,7 +295,7 @@ export default function ProDashboardPage() {
               Sign In to Your Project Tracker
             </h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Enter the email address you used at Stripe checkout. We&apos;ll send an instant 1-click sign-in link—no password required.
+              Enter the email address you used at Stripe checkout. We&apos;ll send an instant 1-click sign-in link—no password required. Paid with a different email? Sign in with the checkout email so Pro activates automatically — if you used another email, contact support@subshieldhq.com and we will link them.
             </p>
 
             {magicLinkSent ? (
@@ -305,7 +332,11 @@ export default function ProDashboardPage() {
                   </h1>
                   {isPro ? (
                     <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                      PRO ACTIVE ({projects.length}/30 Jobs)
+                      PRO ACTIVE{planLabel === "pro_annual" ? " — ANNUAL" : planLabel === "pro_monthly" ? " — MONTHLY" : ""} ({projects.length}/30 Jobs)
+                    </span>
+                  ) : subStatus === "past_due" ? (
+                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                      PAYMENT PAST DUE — UPDATE BILLING TO RESTORE PRO
                     </span>
                   ) : (
                     <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30">
@@ -315,6 +346,8 @@ export default function ProDashboardPage() {
                 </div>
                 <p className="text-xs text-slate-400 mt-1">
                   Signed in as {user.email} • Automated countdown warnings fire 14, 7, and 2 days before statutory cutoffs.
+                  {isPro && projects.length === 0 ? " First step: add your first job below and confirm this email is the one you want alerts sent to." : ""}
+                  {subStatus === "past_due" ? " Your last payment failed, so Pro features are paused. Use Manage Subscription to update your card — access restores automatically once payment succeeds." : ""}
                 </p>
               </div>
 
@@ -404,12 +437,17 @@ export default function ProDashboardPage() {
                   />
                 </div>
               </div>
+              {formError && (
+                <div role="alert" className="p-3.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs leading-relaxed">
+                  {formError}
+                </div>
+              )}
               <button
                 type="submit"
-                disabled={savingProject}
+                disabled={savingProject || !isPro}
                 className="px-6 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs uppercase tracking-wider transition cursor-pointer disabled:opacity-50"
               >
-                {savingProject ? "Saving..." : "Add Job & Calculate Deadlines"}
+                {savingProject ? "Saving..." : isPro ? "Add Job & Calculate Deadlines" : "Activate Pro to Save Tracked Jobs"}
               </button>
             </form>
 
@@ -461,13 +499,21 @@ export default function ProDashboardPage() {
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteProject(job.id)}
-                        className="text-xs text-slate-500 hover:text-rose-400 transition self-end sm:self-center cursor-pointer"
-                      >
-                        Remove
-                      </button>
+                      {pendingDeleteId === job.id ? (
+                        <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+                          <span className="text-[11px] text-slate-400">Remove this job?</span>
+                          <button type="button" onClick={() => handleDeleteProject(job.id)} className="text-xs px-2.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-200 font-bold cursor-pointer">Yes, remove</button>
+                          <button type="button" onClick={() => setPendingDeleteId(null)} className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 cursor-pointer">Keep</button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setPendingDeleteId(job.id)}
+                          className="text-xs text-slate-500 hover:text-rose-400 transition self-end sm:self-center cursor-pointer shrink-0"
+                        >
+                          Remove
+                        </button>
+                      )}
                     </div>
                   );
                 })
