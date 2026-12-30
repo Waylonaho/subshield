@@ -1460,9 +1460,10 @@ export default function AboutPage() {
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
-// gemini-2.5-flash is deprecated by Google and auto-routes to gemini-3.5-flash-lite.
-// Use the current stable free-tier model directly (free of charge on the Free tier).
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+// Fixed to the owner-approved free-tier-eligible model. Actual charges depend
+// on the Google project's billing tier and usage; model choice alone cannot
+// enforce a zero-cost account.
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 export async function POST(req: Request) {
   try {
     const authHeader = req.headers.get("authorization");
@@ -1754,7 +1755,8 @@ function diffDaysFromToday(isoDateStr: string): number {
 
 export async function GET(req: Request) {
   const authHeader = req.headers.get("authorization");
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -1881,7 +1883,8 @@ function shell(inner: string): string {
 
 export async function GET(req: Request) {
   const authHeader = req.headers.get("authorization");
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -5837,15 +5840,10 @@ export default function ChangeOrderCalculatorPage() {
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { createClient } from "@supabase/supabase-js";
+import { supabase } from "@/lib/supabaseClient";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
 
 interface RedFlagItem {
   title: string;
