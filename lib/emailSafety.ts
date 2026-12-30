@@ -36,21 +36,60 @@ export function isoDateOrNull(v: unknown): string | null {
   return s;
 }
 
-/** HMAC token for unsubscribe links. Requires UNSUBSCRIBE_SECRET (falls back to CRON_SECRET). */
-export function unsubscribeToken(email: string): string {
+/**
+ * Unsubscribe HMAC secret. FAIL CLOSED: with no configured secret we refuse
+ * to mint or verify tokens instead of signing with a publicly known empty
+ * key (which would let anyone forge a valid unsubscribe for any address).
+ * Throws a configuration error; callers must surface it as a server error,
+ * never silently proceed.
+ */
+export function unsubscribeSecret(): string {
   const secret = process.env.UNSUBSCRIBE_SECRET || process.env.CRON_SECRET || "";
-  return crypto.createHmac("sha256", secret).update(email.toLowerCase()).digest("hex").slice(0, 32);
+  if (!secret || secret.length < 16) {
+    throw new Error("Unsubscribe secret is not configured (set UNSUBSCRIBE_SECRET or CRON_SECRET)");
+  }
+  return secret;
 }
 
+export function unsubscribeConfigured(): boolean {
+  try {
+    unsubscribeSecret();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** HMAC token for unsubscribe links. Requires a configured secret (throws otherwise). */
+export function unsubscribeToken(email: string): string {
+  return crypto
+    .createHmac("sha256", unsubscribeSecret())
+    .update(email.toLowerCase())
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * Human-clickable unsubscribe URL. GET on this URL shows a confirmation page
+ * and does NOT unsubscribe by itself (mail scanners pre-fetch links); the
+ * actual opt-out happens on the confirmation POST. Throws if unconfigured.
+ */
 export function unsubscribeUrl(email: string): string {
   return `https://www.subshieldhq.com/api/unsubscribe?email=${encodeURIComponent(email)}&token=${unsubscribeToken(email)}`;
 }
 
 export function verifyUnsubscribe(email: string, token: string): boolean {
-  const expected = unsubscribeToken(email);
+  let expected: string;
   try {
-    return token.length === expected.length &&
-      crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
+    expected = unsubscribeToken(email);
+  } catch {
+    return false; // unconfigured secret: nothing verifies (fail closed)
+  }
+  try {
+    return (
+      token.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected))
+    );
   } catch {
     return false;
   }

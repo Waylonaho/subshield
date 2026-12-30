@@ -7,7 +7,7 @@ function slugifyState(name: string): string {
 }
 
 export const metadata: Metadata = {
-  title: "Preliminary Notice Requirements by State (50-State Subcontractor Guide) | SubShieldHQ",
+  title: "Preliminary Notice Requirements by State (50-State Subcontractor Guide)",
   description:
     "State-by-state guide to mandatory construction preliminary notices, Notice to Owner (NTO), and Notice of Furnishing deadlines across all 50 states + D.C.",
   alternates: {

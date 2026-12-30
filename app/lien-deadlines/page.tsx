@@ -7,7 +7,7 @@ function slugifyState(name: string): string {
 }
 
 export const metadata: Metadata = {
-  title: "50-State Mechanics Lien & Preliminary Notice Calculators | SubShieldHQ",
+  title: "50-State Mechanics Lien & Preliminary Notice Calculators",
   description:
     "Select your project state to calculate statutory preliminary notice deadlines, final mechanics lien recording windows, and free .ics calendar reminders across all 50 states + D.C.",
   alternates: {

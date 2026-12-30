@@ -1,10 +1,9 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
-import { Resend } from "resend";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
-import { esc, unsubscribeUrl } from "@/lib/emailSafety";
+import { esc, unsubscribeUrl, unsubscribeConfigured } from "@/lib/emailSafety";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,12 +19,6 @@ function supabaseAdmin() {
     );
   }
   return _admin;
-}
-// Lazy Resend client: constructor throws without a key at build-time collection.
-let _resend: Resend | null = null;
-function resendClient(): Resend {
-  if (!_resend) _resend = new Resend(process.env.RESEND_API_KEY || "re_placeholder_build_only");
-  return _resend;
 }
 
 const FROM = "SubShieldHQ <alerts@subshieldhq.com>";
@@ -59,7 +52,7 @@ function riskTipForState(stateCode: string): string {
 }
 
 function shell(inner: string, email: string): string {
-  const unsub = unsubscribeUrl(email);
+  const unsub = unsubscribeUrl(email); // throws if unconfigured; caller fails closed
   return `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a; line-height: 1.6;">
     <div style="background: #0f172a; color: #ffffff; padding: 20px 24px; border-radius: 8px 8px 0 0;">
       <strong style="font-size: 18px;">Sub<span style="color: #f59e0b;">Shield</span>HQ</strong>
@@ -76,17 +69,32 @@ function shell(inner: string, email: string): string {
   </div>`;
 }
 
-async function isSuppressed(email: string): Promise<boolean> {
-  const { data } = await supabaseAdmin()
+/** FAIL CLOSED: any lookup error means do-not-send. */
+async function isSafeToSend(email: string): Promise<boolean> {
+  const { data, error } = await supabaseAdmin()
     .from("email_suppressions")
     .select("email")
     .eq("email", email)
     .maybeSingle();
-  return !!data;
+  if (error) {
+    console.error(`[lead-nurture] suppression lookup failed for ${email}; NOT sending:`, error.message);
+    return false;
+  }
+  return !data;
 }
 
-/** Claim a durable send slot. Returns true if this run owns the send. */
-async function claimSend(uniqueKey: string, recipient: string, leadId: string | null, step: string): Promise<boolean> {
+const STALE_PENDING_MS = 60 * 60 * 1000;
+type ClaimOutcome = "send" | "skip" | "error";
+
+/**
+ * Durable claim per (lead, step). Rows are NEVER deleted:
+ * - new key -> pending, we send
+ * - sent    -> skip forever
+ * - failed  -> retry (flip to pending), failure history preserved until success overwrites it
+ * - pending -> skip unless stale (>1h crashed), then reclaim; the Resend
+ *              Idempotency-Key (= unique_key) makes reclaim duplicate-safe.
+ */
+async function claimSend(uniqueKey: string, recipient: string, leadId: string | null, step: string): Promise<ClaimOutcome> {
   const { error } = await supabaseAdmin().from("email_sends").insert({
     unique_key: uniqueKey,
     kind: "nurture",
@@ -95,15 +103,42 @@ async function claimSend(uniqueKey: string, recipient: string, leadId: string | 
     sequence_step: step,
     status: "pending",
   });
-  if (error) {
-    if ((error as any).code === "23505") return false; // already claimed/sent
-    throw new Error(`email_sends claim failed: ${error.message}`);
+  if (!error) return "send";
+  if ((error as any).code !== "23505") throw new Error(`email_sends claim failed: ${error.message}`);
+  const { data: row, error: readErr } = await supabaseAdmin()
+    .from("email_sends")
+    .select("status, created_at")
+    .eq("unique_key", uniqueKey)
+    .maybeSingle();
+  if (readErr || !row) throw new Error("email_sends claim row unreadable; refusing to send");
+  if (row.status === "sent") return "skip";
+  if (row.status === "failed") {
+    const { data: upd, error: updErr } = await supabaseAdmin()
+      .from("email_sends")
+      .update({ status: "pending" })
+      .eq("unique_key", uniqueKey)
+      .eq("status", "failed")
+      .select("unique_key");
+    if (updErr) throw new Error(`email_sends retry-claim failed: ${updErr.message}`);
+    return upd && upd.length > 0 ? "send" : "skip";
   }
-  return true;
+  const age = Date.now() - new Date(row.created_at).getTime();
+  if (age > STALE_PENDING_MS) {
+    const { data: upd, error: updErr } = await supabaseAdmin()
+      .from("email_sends")
+      .update({ status: "pending" })
+      .eq("unique_key", uniqueKey)
+      .eq("status", "pending")
+      .lt("created_at", new Date(Date.now() - STALE_PENDING_MS).toISOString())
+      .select("unique_key");
+    if (updErr) throw new Error(`email_sends stale-reclaim failed: ${updErr.message}`);
+    return upd && upd.length > 0 ? "send" : "skip";
+  }
+  return "skip";
 }
 
 async function finishSend(uniqueKey: string, status: "sent" | "failed", resendId: string | null, errMsg: string | null) {
-  await supabaseAdmin()
+  const { error } = await supabaseAdmin()
     .from("email_sends")
     .update({
       status,
@@ -112,6 +147,29 @@ async function finishSend(uniqueKey: string, status: "sent" | "failed", resendId
       sent_at: status === "sent" ? new Date().toISOString() : null,
     })
     .eq("unique_key", uniqueKey);
+  if (error) console.error(`[lead-nurture] ledger ${status} update failed ${uniqueKey}:`, error.message);
+}
+
+/** Raw Resend send with Idempotency-Key = ledger key (ambiguous-response safe). */
+async function sendViaResend(to: string, subject: string, html: string, idempotencyKey: string): Promise<{ id: string | null; error: string | null }> {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return { id: null, error: "RESEND_API_KEY is not configured" };
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({ from: FROM, to: [to], subject, html }),
+    });
+    const body: any = await res.json().catch(() => null);
+    if (!res.ok) return { id: null, error: `Resend HTTP ${res.status}: ${body?.message || body?.name || "send rejected"}` };
+    return { id: body?.id ?? null, error: null };
+  } catch (e: any) {
+    return { id: null, error: `Resend request threw: ${e?.message || String(e)}` };
+  }
 }
 
 export async function GET(req: Request) {
@@ -119,6 +177,10 @@ export async function GET(req: Request) {
   const cronSecret = process.env.CRON_SECRET;
   if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!unsubscribeConfigured()) {
+    console.error("[lead-nurture] unsubscribe secret not configured; refusing to run");
+    return NextResponse.json({ error: "Email configuration missing" }, { status: 500 });
   }
 
   // Wider lookback with durable ledger: each step sends exactly once, ever.
@@ -158,12 +220,13 @@ export async function GET(req: Request) {
     const uniqueKey = `lead:${lead.id}:${step}`;
 
     try {
-      if (await isSuppressed(email)) {
-        suppressed++;
+      if (!(await isSafeToSend(email))) {
+        suppressed++; // suppressed OR lookup failed (fail closed); never sends
         continue;
       }
-      const claimed = await claimSend(uniqueKey, email, lead.id, step);
-      if (!claimed) continue; // already sent/claimed in a prior run — never duplicate
+      const claim = await claimSend(uniqueKey, email, lead.id, step);
+      if (claim === "skip") continue; // already sent/claimed — never duplicate
+      if (claim === "error") { failures++; continue; }
 
       let html = "";
       let subject = "";
@@ -196,14 +259,14 @@ export async function GET(req: Request) {
       `, email);
       }
 
-      const r = await resendClient().emails.send({ from: FROM, to: email, subject, html });
+      const r = await sendViaResend(email, subject, html, uniqueKey);
       if (r.error) {
         failures++;
-        await finishSend(uniqueKey, "failed", null, String((r.error as any).message || "resend error"));
-        // Release the claim so a later run can retry a transient failure.
-        await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey);
+        // DURABLE failure: row stays with status=failed + error. Next run retries
+        // the same key (provider Idempotency-Key makes the retry duplicate-safe).
+        await finishSend(uniqueKey, "failed", null, r.error.slice(0, 500));
       } else {
-        await finishSend(uniqueKey, "sent", (r.data as any)?.id ?? null, null);
+        await finishSend(uniqueKey, "sent", r.id, null);
         if (step === "day7") sentDay7++;
         else if (step === "day3") sentDay3++;
         else sentDay0++;
@@ -211,10 +274,8 @@ export async function GET(req: Request) {
     } catch (e: any) {
       failures++;
       console.error(`[lead-nurture] lead ${lead.id} step ${step} failed:`, e?.message || e);
-      // Claim may exist in pending; release for retry unless already sent.
-      try {
-        await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey).eq("status", "pending");
-      } catch {}
+      // Record durably when we own a pending claim; never delete the row.
+      try { await finishSend(uniqueKey, "failed", null, String(e?.message || e).slice(0, 500)); } catch {}
     }
   }
 

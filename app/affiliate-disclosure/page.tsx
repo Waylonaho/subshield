@@ -2,9 +2,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Affiliate Disclosure | SubShieldHQ",
+  title: "Affiliate Disclosure",
   description:
     "How SubShieldHQ partner and affiliate links work, when we may earn a commission, and how recommendations are chosen.",
+  openGraph: {
+    title: "Affiliate Disclosure | SubShieldHQ",
+    description: "How SubShieldHQ partner and affiliate links work and when we may earn a commission.",
+    url: "https://www.subshieldhq.com/affiliate-disclosure",
+    siteName: "SubShieldHQ",
+    locale: "en_US",
+    type: "website",
+  },
   alternates: { canonical: "/affiliate-disclosure" },
 };
 

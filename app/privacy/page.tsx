@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Privacy Policy | SubShieldHQ",
+  title: "Privacy Policy",
   description:
     "Privacy Policy detailing how SubShieldHQ handles browser-local estimating calculations, Pro account data, and third-party sub-processors.",
   alternates: {

@@ -2,9 +2,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Commercial Subcontractor Legal, Lien & Estimating Guides | SubShieldHQ",
+  title: "Commercial Subcontractor Legal, Lien & Estimating Guides",
   description:
     "Practical commercial construction guides covering 50-state mechanics lien deadlines, retainage and pay-if-paid laws, and true markup vs. gross margin math.",
+  openGraph: {
+    title: "Commercial Subcontractor Guides | SubShieldHQ",
+    description: "50-state lien deadlines, retainage and pay-if-paid rules, and markup vs. margin math for trade contractors.",
+    url: "https://www.subshieldhq.com/guides",
+    siteName: "SubShieldHQ",
+    locale: "en_US",
+    type: "website",
+  },
   alternates: {
     canonical: "/guides",
   },

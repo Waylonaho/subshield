@@ -112,7 +112,7 @@ export default function ContractRedFlagScannerPage() {
                 🔒 Locked to Active SubShield Pro Members
               </h2>
               <p className="text-xs sm:text-sm text-slate-300 max-w-xl leading-relaxed">
-                Sign in to your Pro account to scan unlimited subcontract clauses, or activate SubShield Pro ($19/mo) for automated 30-job lien alerts plus full AI contract red-flag analysis.
+                Sign in to your Pro account to scan subcontract clauses (hourly fair-use limits apply), or activate SubShield Pro ($19/mo) for automated 30-job lien alerts plus AI contract red-flag analysis.
               </p>
             </div>
             <div className="flex flex-wrap gap-3 shrink-0">

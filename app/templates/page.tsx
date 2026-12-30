@@ -2,9 +2,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Free Commercial Subcontractor Bid & Payment Templates | SubShieldHQ",
+  title: "Free Commercial Subcontractor Bid & Payment Templates",
   description:
     "Download free commercial subcontractor bid proposal spreadsheets, conditional lien waiver templates, and Notice of Intent demand letters.",
+  openGraph: {
+    title: "Free Subcontractor Bid & Payment Templates | SubShieldHQ",
+    description: "Free bid estimator spreadsheet, lien waiver templates, and Notice of Intent demand letters.",
+    url: "https://www.subshieldhq.com/templates",
+    siteName: "SubShieldHQ",
+    locale: "en_US",
+    type: "website",
+  },
   alternates: {
     canonical: "/templates",
   },

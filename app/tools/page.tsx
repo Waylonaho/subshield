@@ -5,14 +5,14 @@ import { TRADE_PROFILES } from "@/lib/tradeProfiles";
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 
 export const metadata: Metadata = {
-  title: "Free Construction Estimating & Subcontractor Lien Tools | SubShieldHQ",
+  title: "Free Construction Estimating & Subcontractor Lien Tools",
   description:
     "Free subcontractor calculators and payment protection generators: Direct Cost Bid Estimator, Labor Burden Calculator, Conditional Lien Waiver PDF Generator, Notice of Intent to Lien Letter, and 50-State Lien Deadlines.",
   alternates: {
     canonical: "/tools",
   },
   openGraph: {
-    title: "Free Construction Estimating & Subcontractor Lien Tools | SubShieldHQ",
+    title: "Free Construction Estimating & Subcontractor Lien Tools",
     description:
       "Open-access estimating calculators, PDF lien waiver generators, and 50-state statutory deadline trackers built for trade contractors.",
     url: "https://www.subshieldhq.com/tools",

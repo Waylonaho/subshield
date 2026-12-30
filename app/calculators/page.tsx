@@ -4,7 +4,7 @@ import { TRADE_PROFILES } from "@/lib/tradeProfiles";
 import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 export const metadata: Metadata = {
-  title: "Commercial Subcontractor Bid & Labor Burden Calculators by Trade | SubShieldHQ",
+  title: "Commercial Subcontractor Bid & Labor Burden Calculators by Trade",
   description:
     "Free trade-specific commercial construction bid calculators. Factor workers' comp, FICA/FUTA payroll burden, overhead recovery, and net profit margin across 20+ specialty trades.",
   alternates: {

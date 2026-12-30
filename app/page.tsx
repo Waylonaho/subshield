@@ -639,7 +639,7 @@ export default function Home() {
               </h2>
               <p className="text-slate-300 text-sm mb-6 leading-relaxed">
                 Never forfeit an unpaid invoice over a missed notice window. Track
-                up to 30 active jobs across all 50 states with automatic countdown alarms plus unlimited AI GC Subcontract Red-Flag scans.
+                up to 30 active jobs across all 50 states with automatic countdown alarms plus AI GC Subcontract Red-Flag scans (fair-use hourly limits apply).
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-4">

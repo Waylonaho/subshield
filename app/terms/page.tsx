@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Terms of Service | SubShieldHQ",
+  title: "Terms of Service",
   description:
     "Terms of Service, Unauthorized Practice of Law (UPL) disclaimer, subscription billing terms, and limitation of liability for SubShieldHQ.",
   alternates: {

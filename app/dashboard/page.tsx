@@ -213,26 +213,32 @@ export default function ProDashboardPage() {
     const lienStr = formatIsoDate(lastDateObj);
 
     setSavingProject(true);
-    const { data, error } = await supabase
-      .from("projects")
-      .insert({
-        user_id: user.id,
-        user_email: user.email.toLowerCase(),
+    // Server enforces Pro + 30-project limit (lib/entitlement + DB trigger).
+    // Deadlines are recomputed server-side; prelimStr/lienStr above remain
+    // only as instant client-side feedback values.
+    const { data: { session } } = await supabase.auth.getSession();
+    const res = await fetch("/api/projects", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session?.access_token || ""}`,
+      },
+      body: JSON.stringify({
         project_name: cleanName,
         state_code: stateCode,
         first_work_date: firstWorkDate || null,
         last_work_date: lastWorkDate,
-        prelim_deadline: prelimStr,
-        lien_deadline: lienStr,
-      })
-      .select()
-      .single();
+      }),
+    }).catch(() => null);
+    const payload: any = res ? await res.json().catch(() => null) : null;
+    const data = payload?.project || null;
+    const error = !res ? { message: "Network error saving this job. Please try again." }
+      : !res.ok ? { message: payload?.error || "Could not save this job. Please try again." }
+      : null;
 
     setSavingProject(false);
     if (error) {
-      setFormError(error.message.includes("row-level security") || error.message.toLowerCase().includes("policy")
-        ? "This save was blocked by account permissions. Confirm you are signed in with your Pro email, then try again."
-        : error.message);
+      setFormError(error.message);
     } else if (data) {
       setProjects((prev) =>
         [...prev, data].sort((a, b) =>
