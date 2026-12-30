@@ -73,6 +73,27 @@ export default function ToolsDirectoryPage() {
       href: "/templates/subcontractor-bid-template",
       cta: "Get Free Spreadsheet →",
     },
+    {
+      badge: "Closeout & Retainage",
+      title: "Retainage Release Letter Generator",
+      description: "Generate a retainage release request with the amount held calculated and a closeout checklist; Pro saves the job and tracks the release deadline.",
+      href: "/tools/retainage-release-letter",
+      cta: "Generate Release Letter →",
+    },
+    {
+      badge: "Contract Risk Check",
+      title: "Pay-If-Paid Clause Checker",
+      description: "Paste one payment clause and flag pay-if-paid traps, retainage terms, and waiver language in plain English; Pro unlocks the full AI scanner.",
+      href: "/tools/pay-if-paid-checker",
+      cta: "Check a Clause Free →",
+    },
+    {
+      badge: "Estimating & Margin Protection",
+      title: "Subcontractor Change-Order Pricing Calculator",
+      description: "Price scope changes with labor, materials, equipment, and subs plus transparent markup — so extras protect margin instead of donating it.",
+      href: "/tools/change-order-calculator",
+      cta: "Price a Change Order →",
+    },
   ];
 
   const faqSchema = {

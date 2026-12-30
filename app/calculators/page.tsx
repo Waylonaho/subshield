@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { TRADE_PROFILES } from "@/lib/tradeProfiles";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 export const metadata: Metadata = {
   title: "Commercial Subcontractor Bid & Labor Burden Calculators by Trade | SubShieldHQ",
@@ -152,6 +153,7 @@ export default function TradeCalculatorsHubPage() {
             </Link>
           </div>
         </section>
+        <PartnerAffiliateCards />
       </main>
 
       <footer className="border-t border-slate-800 py-8 px-4 text-center text-xs text-slate-500">

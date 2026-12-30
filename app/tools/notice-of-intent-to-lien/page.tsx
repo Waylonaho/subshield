@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import AffiliateGearSection from "@/components/AffiliateGearSection";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 
@@ -297,6 +298,7 @@ export default function NoticeOfIntentGenerator() {
 
         {/* Back-Office Lien & Document Processing Supplies */}
         <AffiliateGearSection context="lien_office" />
+        <PartnerAffiliateCards />
       </main>
     </div>
   );

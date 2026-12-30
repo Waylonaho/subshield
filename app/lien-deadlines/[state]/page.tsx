@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { STATE_LIEN_RULES, StateLienRule } from "@/lib/statutoryRules";
 import StateLienCalculator from "@/components/StateLienCalculator";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 function slugifyState(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
@@ -226,6 +227,7 @@ export default async function StateLienDeadlinePage({
           </div>
         </section>
 
+        <PartnerAffiliateCards />
         {/* Internal Link Directory of All 51 Jurisdictions */}
         <section className="border-t border-slate-800 pt-10 space-y-4">
           <h2 className="text-base font-bold text-white">

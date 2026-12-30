@@ -1,0 +1,13 @@
+name: Daily SubShield Lead Nurture (Day 0/3/7)
+on:
+  schedule:
+    - cron: '30 13 * * *' # Runs daily at 8:30 AM EST / 1:30 PM UTC, after deadline alerts
+  workflow_dispatch:
+jobs:
+  trigger-nurture:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run SubShield Lead Nurture Sequence
+        run: |
+          curl -f -X GET "https://www.subshieldhq.com/api/cron/lead-nurture" \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}"

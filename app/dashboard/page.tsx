@@ -7,6 +7,7 @@ import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import type { User } from "@supabase/supabase-js";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
+const STRIPE_PRO_ANNUAL_URL = "https://buy.stripe.com/28EcN54xH2oBddy3pL2VG03";
 
 interface TrackedProject {
   id: string;
@@ -327,12 +328,20 @@ export default function ProDashboardPage() {
                   {openingPortal ? "Opening Portal..." : "Manage Subscription →"}
                 </button>
               ) : (
-                <a
-                  href={STRIPE_PRO_URL}
-                  className="px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs uppercase tracking-wider transition shrink-0"
-                >
-                  Activate Automated Alerts ($19/mo)
-                </a>
+                <div className="flex flex-col gap-2 shrink-0">
+                  <a
+                    href={STRIPE_PRO_URL}
+                    className="px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs uppercase tracking-wider transition text-center"
+                  >
+                    Activate Automated Alerts ($19/mo)
+                  </a>
+                  <a
+                    href={STRIPE_PRO_ANNUAL_URL}
+                    className="px-5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 font-bold text-[11px] uppercase tracking-wider transition text-center"
+                  >
+                    Annual $179/yr — Save ~21%
+                  </a>
+                </div>
               )}
             </div>
 
