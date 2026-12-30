@@ -15,6 +15,7 @@
   - app/api/analyze-contract/route.ts
   - app/api/billing/portal/route.ts
   - app/api/cron/deadline-alerts/route.ts
+  - app/api/cron/lead-nurture/route.ts
   - app/api/leads/route.ts
   - app/api/send-document-copy/route.ts
   - app/api/webhooks/stripe/route.ts
@@ -35,16 +36,21 @@
   - app/templates/subcontractor-bid-template/page.tsx
   - app/terms/page.tsx
   - app/tools/page.tsx
+  - app/tools/change-order-calculator/page.tsx
   - app/tools/contract-red-flag-scanner/page.tsx
   - app/tools/labor-burden-calculator/page.tsx
   - app/tools/lien-waiver-generator/page.tsx
   - app/tools/lien-waiver-generator/[state]/page.tsx
   - app/tools/notice-of-intent-to-lien/page.tsx
+  - app/tools/pay-if-paid-checker/page.tsx
+  - app/tools/retainage-release-letter/page.tsx
   - components/AffiliateGearSection.tsx
+  - components/PartnerAffiliateCards.tsx
   - components/StateLienCalculator.tsx
   - components/StateLienWaiverTool.tsx
   - components/TradeBidCalculator.tsx
   - lib/affiliateLinks.ts
+  - lib/billing.ts
   - lib/commercialContractRules.ts
   - lib/generateIcs.ts
   - lib/statutoryRules.ts
@@ -1238,6 +1244,24 @@ export default function sitemap(): MetadataRoute.Sitemap {
       priority: 0.85,
     },
     {
+      url: `${baseUrl}/tools/retainage-release-letter`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
+      url: `${baseUrl}/tools/pay-if-paid-checker`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
+      url: `${baseUrl}/tools/change-order-calculator`,
+      lastModified: now,
+      changeFrequency: "monthly",
+      priority: 0.9,
+    },
+    {
       url: `${baseUrl}/guides/markup-vs-margin-construction`,
       lastModified: now,
       changeFrequency: "monthly",
@@ -1787,6 +1811,173 @@ export async function GET(req: Request) {
 
 --- END FILE: app/api/cron/deadline-alerts/route.ts ---
 
+--- START FILE: app/api/cron/lead-nurture/route.ts ---
+import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+import { Resend } from "resend";
+import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
+import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const supabaseAdmin = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
+);
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+const FROM = "SubShieldHQ <alerts@subshieldhq.com>";
+const BASE = "https://www.subshieldhq.com";
+
+function slugifyState(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+}
+
+function daysSince(iso: string): number {
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return -1;
+  return Math.floor((Date.now() - t) / (1000 * 60 * 60 * 24));
+}
+
+function riskTipForState(stateCode: string): string {
+  const code = (stateCode || "SC").toUpperCase();
+  const tips: Record<string, string> = {
+    CA: "California trap: progress payments can be conditioned on a proper conditional waiver, but retainage and unbilled extras must be expressly preserved as exceptions — and California's statutory waiver forms must be used verbatim.",
+    TX: "Texas trap: derivative claimants must send monthly notices on time. Missing one month's notice can cut off lien rights for that month's work even if the job is otherwise perfect.",
+    FL: "Florida trap: your Notice to Owner must be served within 45 days of first furnishing (and before final payment). Miss that window and the lien clock never really starts in your favor.",
+    SC: "South Carolina trap: you generally have 90 days from last furnishing to record your lien. Retainage disputes often surface after substantial completion — calendar the deadline from your last work, not from when the GC promises to pay.",
+    NY: "New York trap: commercial liens run 8 months from last furnishing, but trust-fund diversion rules make diversion of construction funds a serious issue. Keep pay-app and waiver paperwork airtight.",
+  };
+  if (tips[code]) return tips[code];
+  const rule = STATE_LIEN_RULES[code];
+  if (rule) {
+    return `${rule.name} trap: under ${rule.statutoryNoticeName}, the filing window is ${rule.lienFilingDays} days. Retainage is often released months after substantial completion — track the deadline from your last furnishing date, not from the GC's payment promise.`;
+  }
+  return "Common trap: signing an unconditional waiver (or a final waiver that doesn't except retainage) before the check clears can surrender the very leverage that gets retainage released. Use conditional waivers and list retainage as an exception until funds clear.";
+}
+
+function shell(inner: string): string {
+  return `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a; line-height: 1.6;">
+    <div style="background: #0f172a; color: #ffffff; padding: 20px 24px; border-radius: 8px 8px 0 0;">
+      <strong style="font-size: 18px;">Sub<span style="color: #f59e0b;">Shield</span>HQ</strong>
+      <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">Subcontractor Payment &amp; Lien Protection</p>
+    </div>
+    <div style="border: 1px solid #e2e8f0; border-top: none; padding: 24px; border-radius: 0 0 8px 8px;">
+      ${inner}
+      <p style="font-size: 11px; color: #64748b; margin-top: 24px;">
+        Informational self-help only; not legal advice. Verify deadlines and forms against your state's statute and contract, ideally with construction counsel.
+        Questions? Reply to support@subshieldhq.com.
+      </p>
+    </div>
+  </div>`;
+}
+
+export async function GET(req: Request) {
+  const authHeader = req.headers.get("authorization");
+  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  // Fetch recent leads (last 10 days) so Day 0/3/7 windows are covered.
+  const since = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+  const { data: leads, error } = await supabaseAdmin
+    .from("lead_reminders")
+    .select("*")
+    .gte("created_at", since)
+    .order("created_at", { ascending: true })
+    .limit(200);
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+  if (!leads || leads.length === 0) {
+    return NextResponse.json({ sent: 0, message: "No recent leads" });
+  }
+
+  let sentDay0 = 0;
+  let sentDay3 = 0;
+  let sentDay7 = 0;
+  const seen = new Set<string>();
+
+  for (const lead of leads) {
+    const email = String(lead.email || "").toLowerCase().trim();
+    if (!email.includes("@")) continue;
+    const stateCode = String(lead.state_code || "SC").toUpperCase();
+    const rule = STATE_LIEN_RULES[stateCode];
+    const stateName = rule?.name || stateCode;
+    const stateSlug = rule ? slugifyState(rule.name) : "south-carolina";
+    const age = daysSince(String(lead.created_at || ""));
+    if (age < 0) continue;
+
+    // Day 7 upgrade pitch (check first so older leads get the final email)
+    if (age >= 7) {
+      const key = `d7:${lead.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const html = shell(`
+        <h2 style="margin-top: 0;">Track every job's deadlines in one place</h2>
+        <p style="font-size: 14px; color: #334155;">You generated a <strong>${lead.document_type || "document"}</strong> for ${stateName}${lead.project_location ? ` (${lead.project_location})` : ""}. The free tools handle one job at a time — <strong>SubShield Pro</strong> tracks up to <strong>30 active jobs</strong> with automated 14-day, 7-day, and 2-day alerts before preliminary-notice and lien cutoffs, plus the AI GC Subcontract Red-Flag Scanner.</p>
+        <p style="font-size: 14px; color: #334155;"><a href="${STRIPE_PRO_MONTHLY_URL}" style="color: #d97706; font-weight: bold;">SubShield Pro — $19/month</a> &nbsp;·&nbsp; <a href="${STRIPE_PRO_ANNUAL_URL}" style="color: #d97706; font-weight: bold;">Annual — $179/year (save ~21%)</a></p>
+        <p style="font-size: 13px; color: #64748b;">One missed filing window can forfeit 100% of your lien leverage on unpaid retainage. Put the countdown on autopilot.</p>
+      `);
+      const r = await resend.emails.send({
+        from: FROM,
+        to: email,
+        subject: `Track up to 30 jobs — SubShield Pro ($19/mo or $179/yr)`,
+        html,
+      });
+      if (!r.error) sentDay7++;
+    } else if (age >= 3) {
+      const key = `d3:${lead.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const html = shell(`
+        <h2 style="margin-top: 0;">A ${stateName} contract trap worth checking before you sign</h2>
+        <p style="font-size: 14px; color: #334155;">${riskTipForState(stateCode)}</p>
+        <p style="font-size: 14px; color: #334155;">Paste one clause into the free checker and see what it flags in plain English: <a href="${BASE}/tools/pay-if-paid-checker" style="color: #d97706; font-weight: bold;">Pay-If-Paid Clause Checker →</a> For a full subcontract scan, Pro unlocks the <a href="${BASE}/tools/contract-red-flag-scanner" style="color: #d97706; font-weight: bold;">AI Contract Red-Flag Scanner</a>.</p>
+      `);
+      const r = await resend.emails.send({
+        from: FROM,
+        to: email,
+        subject: `${stateName} pay-if-paid / retainage trap — free clause checker`,
+        html,
+      });
+      if (!r.error) sentDay3++;
+    } else if (age === 0) {
+      const key = `d0:${lead.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const cutoff = lead.estimated_cutoff_date
+        ? `<p style="font-size: 14px; color: #334155;">Your estimated ${stateCode} lien cutoff from the generator: <strong>${lead.estimated_cutoff_date}</strong>. Double-check the trigger date and county recording rules before relying on it.</p>`
+        : "";
+      const html = shell(`
+        <h2 style="margin-top: 0;">Your ${lead.document_type || "document"} record — ${stateName}</h2>
+        <p style="font-size: 14px; color: #334155;">Thanks for using SubShieldHQ. Here is the ${stateCode} record we saved for you${lead.project_location ? ` — <strong>${lead.project_location}</strong>` : ""}${lead.amount ? ` · $${lead.amount}` : ""}:</p>
+        ${cutoff}
+        <p style="font-size: 14px; color: #334155;">Next step: review your state's deadline guide — <a href="${BASE}/lien-deadlines/${stateSlug}" style="color: #d97706; font-weight: bold;">${stateName} lien deadlines →</a> ${rule ? `( ${rule.lienFilingDays}-day filing window under ${rule.statutoryNoticeName} )` : ""}</p>
+        <p style="font-size: 13px; color: #64748b;">Tip: always use a <em>conditional</em> waiver that excepts retainage and unbilled change orders until payment actually clears.</p>
+      `);
+      const r = await resend.emails.send({
+        from: FROM,
+        to: email,
+        subject: `Your ${stateCode} document copy + ${stateName} deadline guide`,
+        html,
+      });
+      if (!r.error) sentDay0++;
+    }
+  }
+
+  return NextResponse.json({
+    success: true,
+    sentDay0,
+    sentDay3,
+    sentDay7,
+    checked: leads.length,
+  });
+}
+
+--- END FILE: app/api/cron/lead-nurture/route.ts ---
+
 --- START FILE: app/api/leads/route.ts ---
 import { NextResponse } from "next/server";
 import { Resend } from "resend";
@@ -2012,35 +2203,66 @@ import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
-function verifyStripeSignature(
-  rawBody: string,
-  signatureHeader: string,
-  secret: string
-): boolean {
+function verifyStripeSignature(rawBody: string, signatureHeader: string, secret: string): boolean {
+  if (!signatureHeader || !secret) return false;
   const parts = signatureHeader.split(",");
   const timestamp = parts.find((p) => p.startsWith("t="))?.split("=")[1];
   const v1Signature = parts.find((p) => p.startsWith("v1="))?.split("=")[1];
-
   if (!timestamp || !v1Signature) return false;
-
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 300) return false;
   const signedPayload = `${timestamp}.${rawBody}`;
-  const expectedSig = crypto
-    .createHmac("sha256", secret)
-    .update(signedPayload, "utf8")
-    .digest("hex");
+  const expectedSig = crypto.createHmac("sha256", secret).update(signedPayload, "utf8").digest("hex");
+  try { return crypto.timingSafeEqual(Buffer.from(v1Signature), Buffer.from(expectedSig)); } catch { return false; }
+}
 
+const ANNUAL_PRICE_ID = "price_1UsHmeExAhyImJqskqgmcA7H";
+const ANNUAL_LOOKUP_KEY = "subshield_pro_annual";
+
+async function fetchSubscriptionPriceId(subscriptionId: string): Promise<string | null> {
+  const secret = process.env.STRIPE_SECRET_KEY;
+  if (!secret || !subscriptionId) return null;
   try {
-    return crypto.timingSafeEqual(
-      Buffer.from(v1Signature),
-      Buffer.from(expectedSig)
-    );
-  } catch {
-    return false;
+    const res = await fetch(`https://api.stripe.com/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, { headers: { Authorization: `Bearer ${secret}` } });
+    if (!res.ok) return null;
+    const sub = await res.json();
+    return sub?.items?.data?.[0]?.price?.id ?? null;
+  } catch { return null; }
+}
+
+async function syncAccess(opts: { email?: string | null; stripeCustomerId?: string | null; stripeSubscriptionId?: string | null; plan?: string | null; active: boolean; statusLabel: string }) {
+  const now = new Date().toISOString();
+  const email = opts.email?.toLowerCase().trim() || null;
+  if (email) {
+    await supabaseAdmin.from("subscriptions").upsert({ email, stripe_customer_id: opts.stripeCustomerId || null, status: opts.statusLabel, updated_at: now }, { onConflict: "email" });
+  } else if (opts.stripeCustomerId) {
+    await supabaseAdmin.from("subscriptions").update({ status: opts.statusLabel, updated_at: now }).eq("stripe_customer_id", opts.stripeCustomerId);
+  }
+  let profileQuery = supabaseAdmin.from("profiles").select("id");
+  if (opts.stripeCustomerId) profileQuery = profileQuery.eq("stripe_customer_id", opts.stripeCustomerId);
+  else if (opts.stripeSubscriptionId) profileQuery = profileQuery.eq("stripe_subscription_id", opts.stripeSubscriptionId);
+  else if (email) profileQuery = profileQuery.ilike("email", email);
+  else return;
+  const { data: profiles } = await profileQuery.limit(5);
+  const patch: Record<string, unknown> = { subscription_status: opts.statusLabel, is_pro: opts.active, updated_at: now };
+  if (opts.stripeCustomerId) patch.stripe_customer_id = opts.stripeCustomerId;
+  if (opts.stripeSubscriptionId) patch.stripe_subscription_id = opts.stripeSubscriptionId;
+  if (opts.plan) patch.plan = opts.plan;
+  if (profiles && profiles.length > 0) {
+    for (const p of profiles) await supabaseAdmin.from("profiles").update(patch).eq("id", p.id);
+    return;
+  }
+  if (email && opts.stripeCustomerId) {
+    const { data: byEmail } = await supabaseAdmin.from("profiles").select("id").ilike("email", email).limit(5);
+    if (byEmail) for (const p of byEmail) await supabaseAdmin.from("profiles").update(patch).eq("id", p.id);
   }
 }
 
@@ -2048,52 +2270,34 @@ export async function POST(req: Request) {
   const rawBody = await req.text();
   const signature = req.headers.get("stripe-signature") || "";
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || "";
-
-  if (!verifyStripeSignature(rawBody, signature, webhookSecret)) {
-    return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
-  }
-
-  const event = JSON.parse(rawBody);
-
+  if (!verifyStripeSignature(rawBody, signature, webhookSecret)) return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
+  let event: any;
+  try { event = JSON.parse(rawBody); } catch { return NextResponse.json({ error: "Invalid payload" }, { status: 400 }); }
   try {
     if (event.type === "checkout.session.completed") {
       const session = event.data.object;
-      const email = (
-        session.customer_details?.email ||
-        session.customer_email ||
-        ""
-      )
-        .toLowerCase()
-        .trim();
-
-      if (email) {
-        await supabaseAdmin.from("subscriptions").upsert({
-          email,
-          stripe_customer_id: session.customer || null,
-          status: "active",
-          updated_at: new Date().toISOString(),
-        });
-      }
-    } else if (
-      event.type === "customer.subscription.updated" ||
-      event.type === "customer.subscription.deleted"
-    ) {
+      const email = (session.customer_details?.email || session.customer_email || "").toLowerCase().trim();
+      const customerId = session.customer || null;
+      const subscriptionId = session.subscription || null;
+      let priceId: string | null = null;
+      if (subscriptionId) priceId = await fetchSubscriptionPriceId(subscriptionId);
+      const plan = priceId === ANNUAL_PRICE_ID || session.amount_total === 17900 ? "pro_annual" : "pro_monthly";
+      const isPaid = session.payment_status === "paid" || session.mode === "subscription";
+      await syncAccess({ email: email || null, stripeCustomerId: customerId, stripeSubscriptionId: subscriptionId, plan, active: isPaid, statusLabel: isPaid ? "active" : "inactive" });
+    } else if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
       const subscription = event.data.object;
-      const status =
-        subscription.status === "active" || subscription.status === "trialing"
-          ? "active"
-          : "inactive";
-
-      if (subscription.customer) {
-        await supabaseAdmin
-          .from("subscriptions")
-          .update({ status, updated_at: new Date().toISOString() })
-          .eq("stripe_customer_id", subscription.customer);
-      }
+      const priceId = subscription?.items?.data?.[0]?.price?.id ?? null;
+      const lookupKey = subscription?.items?.data?.[0]?.price?.lookup_key ?? null;
+      const plan = priceId === ANNUAL_PRICE_ID || lookupKey === ANNUAL_LOOKUP_KEY ? "pro_annual" : "pro_monthly";
+      const isActive = subscription.status === "active" || subscription.status === "trialing";
+      await syncAccess({ email: subscription.customer_email || null, stripeCustomerId: subscription.customer || null, stripeSubscriptionId: subscription.id || null, plan, active: isActive, statusLabel: isActive ? "active" : "inactive" });
+    } else if (event.type === "invoice.payment_failed") {
+      const invoice = event.data.object;
+      await syncAccess({ stripeCustomerId: invoice.customer || null, active: false, statusLabel: "past_due" });
     }
-
     return NextResponse.json({ received: true });
   } catch (err) {
+    console.error("Stripe webhook handler error", err);
     return NextResponse.json({ error: "Webhook handler error" }, { status: 500 });
   }
 }
@@ -2104,6 +2308,7 @@ export async function POST(req: Request) {
 import type { Metadata } from "next";
 import Link from "next/link";
 import { TRADE_PROFILES } from "@/lib/tradeProfiles";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 export const metadata: Metadata = {
   title: "Commercial Subcontractor Bid & Labor Burden Calculators by Trade | SubShieldHQ",
@@ -2255,6 +2460,7 @@ export default function TradeCalculatorsHubPage() {
             </Link>
           </div>
         </section>
+        <PartnerAffiliateCards />
       </main>
 
       <footer className="border-t border-slate-800 py-8 px-4 text-center text-xs text-slate-500">
@@ -2565,6 +2771,7 @@ import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import type { User } from "@supabase/supabase-js";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
+const STRIPE_PRO_ANNUAL_URL = "https://buy.stripe.com/28EcN54xH2oBddy3pL2VG03";
 
 interface TrackedProject {
   id: string;
@@ -2885,12 +3092,20 @@ export default function ProDashboardPage() {
                   {openingPortal ? "Opening Portal..." : "Manage Subscription →"}
                 </button>
               ) : (
-                <a
-                  href={STRIPE_PRO_URL}
-                  className="px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs uppercase tracking-wider transition shrink-0"
-                >
-                  Activate Automated Alerts ($19/mo)
-                </a>
+                <div className="flex flex-col gap-2 shrink-0">
+                  <a
+                    href={STRIPE_PRO_URL}
+                    className="px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs uppercase tracking-wider transition text-center"
+                  >
+                    Activate Automated Alerts ($19/mo)
+                  </a>
+                  <a
+                    href={STRIPE_PRO_ANNUAL_URL}
+                    className="px-5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 font-bold text-[11px] uppercase tracking-wider transition text-center"
+                  >
+                    Annual $179/yr — Save ~21%
+                  </a>
+                </div>
               )}
             </div>
 
@@ -3956,6 +4171,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { STATE_LIEN_RULES, StateLienRule } from "@/lib/statutoryRules";
 import StateLienCalculator from "@/components/StateLienCalculator";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 function slugifyState(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
@@ -4179,6 +4395,7 @@ export default async function StateLienDeadlinePage({
           </div>
         </section>
 
+        <PartnerAffiliateCards />
         {/* Internal Link Directory of All 51 Jurisdictions */}
         <section className="border-t border-slate-800 pt-10 space-y-4">
           <h2 className="text-base font-bold text-white">
@@ -5221,6 +5438,27 @@ export default function ToolsDirectoryPage() {
       href: "/templates/subcontractor-bid-template",
       cta: "Get Free Spreadsheet →",
     },
+    {
+      badge: "Closeout & Retainage",
+      title: "Retainage Release Letter Generator",
+      description: "Generate a retainage release request with the amount held calculated and a closeout checklist; Pro saves the job and tracks the release deadline.",
+      href: "/tools/retainage-release-letter",
+      cta: "Generate Release Letter →",
+    },
+    {
+      badge: "Contract Risk Check",
+      title: "Pay-If-Paid Clause Checker",
+      description: "Paste one payment clause and flag pay-if-paid traps, retainage terms, and waiver language in plain English; Pro unlocks the full AI scanner.",
+      href: "/tools/pay-if-paid-checker",
+      cta: "Check a Clause Free →",
+    },
+    {
+      badge: "Estimating & Margin Protection",
+      title: "Subcontractor Change-Order Pricing Calculator",
+      description: "Price scope changes with labor, materials, equipment, and subs plus transparent markup — so extras protect margin instead of donating it.",
+      href: "/tools/change-order-calculator",
+      cta: "Price a Change Order →",
+    },
   ];
 
   const faqSchema = {
@@ -5371,6 +5609,219 @@ export default function ToolsDirectoryPage() {
 }
 
 --- END FILE: app/tools/page.tsx ---
+
+--- START FILE: app/tools/change-order-calculator/page.tsx ---
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
+import AffiliateGearSection from "@/components/AffiliateGearSection";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
+import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
+
+function money(n: number): string {
+  return n.toLocaleString("en-US", { style: "currency", currency: "USD" });
+}
+function num(s: string): number {
+  const n = Number(String(s).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
+
+export default function ChangeOrderCalculatorPage() {
+  const [projectName, setProjectName] = useState("");
+  const [description, setDescription] = useState("");
+  const [laborHours, setLaborHours] = useState("40");
+  const [laborRate, setLaborRate] = useState("65");
+  const [materials, setMaterials] = useState("1200");
+  const [equipment, setEquipment] = useState("300");
+  const [subs, setSubs] = useState("0");
+  const [markupPct, setMarkupPct] = useState("15");
+  const [bondPct, setBondPct] = useState("0");
+  const [stateCode, setStateCode] = useState("SC");
+  const [legalAccepted, setLegalAccepted] = useState(false);
+  const [recipientEmail, setRecipientEmail] = useState("");
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [emailStatus, setEmailStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const states = Object.values(STATE_LIEN_RULES).sort((a, b) => a.name.localeCompare(b.name));
+  const selectedState = STATE_LIEN_RULES[stateCode] || states[0];
+
+  const calc = useMemo(() => {
+    const labor = num(laborHours) * num(laborRate);
+    const direct = labor + num(materials) + num(equipment) + num(subs);
+    const markupAmt = (direct * num(markupPct)) / 100;
+    const subtotal = direct + markupAmt;
+    const bondAmt = (subtotal * num(bondPct)) / 100;
+    const total = subtotal + bondAmt;
+    const margin = total > 0 ? ((total - direct) / total) * 100 : 0;
+    return { labor, direct, markupAmt, subtotal, bondAmt, total, margin };
+  }, [laborHours, laborRate, materials, equipment, subs, markupPct, bondPct]);
+
+  const handlePrint = () => {
+    if (!legalAccepted) { alert("Please check the acknowledgment before printing."); return; }
+    window.print();
+  };
+
+  const handleEmailCopy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailStatus(null);
+    if (!recipientEmail.includes("@")) { setEmailStatus({ ok: false, msg: "Enter a valid email address." }); return; }
+    setSendingEmail(true);
+    try {
+      const res = await fetch("/api/send-document-copy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: recipientEmail,
+          documentType: "Change-Order Pricing Worksheet",
+          stateCode: selectedState.code,
+          stateName: selectedState.name,
+          claimantName: "",
+          counterpartyName: "",
+          projectLocation: projectName,
+          amount: calc.total.toFixed(2),
+          referenceDate: "",
+          filingWindowDays: selectedState.lienFilingDays,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) setEmailStatus({ ok: false, msg: data.error || "Could not send email." });
+      else { setEmailStatus({ ok: true, msg: "Sent! Check your inbox for your priced worksheet record." }); setRecipientEmail(""); }
+    } catch { setEmailStatus({ ok: false, msg: "Network error sending email." }); }
+    finally { setSendingEmail(false); }
+  };
+
+  const inputCls = "w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500";
+  const labelCls = "block text-xs font-semibold text-slate-300 uppercase mb-1.5";
+  const row = (label: string, val: string, bold = false) => (
+    <div className="flex items-center justify-between text-sm">
+      <span className="text-slate-400">{label}</span>
+      <span className={bold ? "font-extrabold text-white" : "font-semibold text-slate-200"}>{val}</span>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50 print:hidden">
+        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
+          <Link href="/" className="font-extrabold text-xl tracking-tight text-white">Sub<span className="text-amber-500">Shield</span>HQ</Link>
+          <div className="flex items-center gap-4 text-xs">
+            <Link href="/calculators" className="text-slate-300 hover:text-white transition hidden sm:inline">Bid Calculators</Link>
+            <Link href="/tools" className="text-slate-300 hover:text-white transition hidden md:inline">All Tools</Link>
+            <Link href="/" className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold transition">← Home</Link>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-10 flex-1 w-full space-y-8">
+        <div className="print:hidden space-y-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-amber-500">Estimating &amp; Margin Protection</span>
+          <h1 className="text-3xl sm:text-4xl font-extrabold text-white">Subcontractor Change-Order Pricing Calculator</h1>
+          <p className="text-slate-400 text-sm max-w-3xl">
+            Price scope changes with labor, materials, equipment, and subs — then apply markup and bond transparently so the change order protects margin instead of donating it. Educational estimating aid; not legal advice.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4 print:hidden">
+            <div><label className={labelCls}>Project / Job Name</label><input className={inputCls} placeholder="e.g. Greenville Office — Add alternate 2" value={projectName} onChange={(e) => setProjectName(e.target.value)} /></div>
+            <div><label className={labelCls}>Change Description</label><input className={inputCls} placeholder="e.g. Added 1,200 SF slab thickening + embeds" value={description} onChange={(e) => setDescription(e.target.value)} /></div>
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className={labelCls}>Labor Hours</label><input className={inputCls} value={laborHours} onChange={(e) => setLaborHours(e.target.value)} /></div>
+              <div><label className={labelCls}>Burdened Rate ($/hr)</label><input className={inputCls} value={laborRate} onChange={(e) => setLaborRate(e.target.value)} /></div>
+            </div>
+            <div><label className={labelCls}>Materials ($)</label><input className={inputCls} value={materials} onChange={(e) => setMaterials(e.target.value)} /></div>
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className={labelCls}>Equipment / Rentals ($)</label><input className={inputCls} value={equipment} onChange={(e) => setEquipment(e.target.value)} /></div>
+              <div><label className={labelCls}>Subcontractors ($)</label><input className={inputCls} value={subs} onChange={(e) => setSubs(e.target.value)} /></div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className={labelCls}>Markup %</label><input className={inputCls} value={markupPct} onChange={(e) => setMarkupPct(e.target.value)} /></div>
+              <div><label className={labelCls}>Bond % (if any)</label><input className={inputCls} value={bondPct} onChange={(e) => setBondPct(e.target.value)} /></div>
+            </div>
+            <div>
+              <label className={labelCls}>Project State (for deadline context)</label>
+              <select className={inputCls} value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
+                {states.map((s) => <option key={s.code} value={s.code}>{s.name} ({s.code})</option>)}
+              </select>
+              <p className="text-[11px] text-slate-500 mt-1">{selectedState.code}: {selectedState.lienFilingDays}-day lien window under {selectedState.statutoryNoticeName}. Unapproved extras still need notice discipline.</p>
+            </div>
+            <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
+              <input type="checkbox" checked={legalAccepted} onChange={(e) => setLegalAccepted(e.target.checked)} className="mt-0.5 accent-amber-500" />
+              <span>I acknowledge this is an estimating aid, not a quote or legal advice. Confirm change-order notice requirements and markup caps in my subcontract before relying on this price.</span>
+            </label>
+            <button type="button" onClick={handlePrint} disabled={!legalAccepted} className={`w-full py-3 rounded-lg font-bold text-sm transition ${legalAccepted ? "bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer" : "bg-slate-800 text-slate-500 cursor-not-allowed"}`}>
+              Print / Save Worksheet as PDF
+            </button>
+            <form onSubmit={handleEmailCopy} className="pt-4 border-t border-slate-800 space-y-2.5">
+              <label className="block text-xs font-bold text-slate-200">Email Me This Worksheet (Free)</label>
+              <div className="flex gap-2">
+                <input type="email" required placeholder="you@company.com" value={recipientEmail} onChange={(e) => setRecipientEmail(e.target.value)} className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500" />
+                <button type="submit" disabled={sendingEmail} className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs transition cursor-pointer disabled:opacity-50">{sendingEmail ? "Sending..." : "Email Copy"}</button>
+              </div>
+              {emailStatus ? <p className={`text-xs ${emailStatus.ok ? "text-emerald-400" : "text-rose-400"}`}>{emailStatus.msg}</p> : null}
+            </form>
+          </div>
+
+          <div className="lg:col-span-7 space-y-4">
+            <div className="bg-white text-slate-900 rounded-xl p-8 sm:p-10 shadow-xl font-serif text-sm leading-relaxed space-y-5">
+              <div className="text-center border-b-2 border-slate-900 pb-4">
+                <h2 className="text-lg font-bold tracking-wide uppercase">Change-Order Pricing Worksheet</h2>
+                <p className="text-xs text-slate-600 mt-1">{projectName || "[Project / Job Name]"} · {selectedState.name} ({selectedState.code})</p>
+              </div>
+              <p><strong>Scope:</strong> {description || "[Describe the added/changed work]"}</p>
+              <div className="space-y-2 text-slate-800">
+                {row(`Labor — ${num(laborHours)} hrs × ${money(num(laborRate))}`, money(calc.labor))}
+                {row("Materials", money(num(materials)))}
+                {row("Equipment / rentals", money(num(equipment)))}
+                {row("Subcontractors", money(num(subs)))}
+                <div className="border-t border-slate-300 pt-2">{row("Direct cost subtotal", money(calc.direct), true)}</div>
+                {row(`Markup (${num(markupPct)}%)`, money(calc.markupAmt))}
+                {row("Subtotal with markup", money(calc.subtotal))}
+                {num(bondPct) > 0 ? row(`Bond (${num(bondPct)}%)`, money(calc.bondAmt)) : null}
+                <div className="border-t-2 border-slate-900 pt-2">{row("TOTAL CHANGE-ORDER PRICE", money(calc.total), true)}</div>
+              </div>
+              <p className="text-xs bg-slate-50 border border-slate-200 p-3">
+                Implied gross margin on this price: <strong>{calc.margin.toFixed(1)}%</strong>. Remember: markup % ≠ margin %. At {num(markupPct)}% markup, margin is {calc.total > 0 ? (((calc.markupAmt + calc.bondAmt) / calc.total) * 100).toFixed(1) : "0.0"}% before overhead.
+              </p>
+              <p className="text-xs text-slate-600">
+                Submit with written direction, T&amp;M tickets, and photos. Calendar the change-order notice window in your subcontract — late notice is the #1 reason priced extras go unpaid. {selectedState.code} lien window: {selectedState.lienFilingDays} days ({selectedState.statutoryNoticeName}).
+              </p>
+              <div className="pt-6 grid grid-cols-2 gap-8 text-xs">
+                <div><div className="border-b border-slate-900 h-8"></div><p className="mt-1 font-bold">Subcontractor</p><p className="text-slate-600">Date</p></div>
+                <div><div className="border-b border-slate-900 h-8"></div><p className="mt-1 font-bold">GC / Owner Approval</p><p className="text-slate-600">Date</p></div>
+              </div>
+              <div className="pt-4 border-t border-slate-200 text-[10px] text-slate-500 font-sans">
+                Estimating worksheet generated via SubShieldHQ. Informational only; not legal advice. Verify markup caps, notice windows, and tax treatment in your subcontract.
+              </div>
+            </div>
+
+            <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/30 border border-amber-500/40 rounded-xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5 print:hidden">
+              <div className="space-y-1.5">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">SubShield Pro • $19/mo or $179/yr</span>
+                <h2 className="text-base font-extrabold text-white">Save Priced Changes to the Job — With Deadline Alerts</h2>
+                <p className="text-xs text-slate-300 leading-relaxed">Pro saves job context and fires 14/7/2-day alerts so a priced change never becomes a missed preliminary-notice or lien deadline across up to 30 active jobs.</p>
+              </div>
+              <div className="flex flex-col gap-2 shrink-0 w-full sm:w-auto">
+                <a href={STRIPE_PRO_MONTHLY_URL} className="px-5 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs uppercase tracking-wider text-center transition">Activate Pro ($19/mo) →</a>
+                <a href={STRIPE_PRO_ANNUAL_URL} className="px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs uppercase tracking-wider text-center transition">Annual $179/yr — Save ~21%</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <AffiliateGearSection context="estimating" />
+        <PartnerAffiliateCards />
+      </main>
+      <footer className="border-t border-slate-800 py-8 px-4 text-center text-xs text-slate-500 print:hidden">
+        <p>© {new Date().getFullYear()} SubShieldHQ. Informational tools only; not legal advice.</p>
+      </footer>
+    </div>
+  );
+}
+
+--- END FILE: app/tools/change-order-calculator/page.tsx ---
 
 --- START FILE: app/tools/contract-red-flag-scanner/page.tsx ---
 "use client";
@@ -5944,6 +6395,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import AffiliateGearSection from "@/components/AffiliateGearSection";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 
@@ -6454,6 +6906,7 @@ export default function LienWaiverGenerator() {
         </div>
 
         <AffiliateGearSection context="lien_office" />
+        <PartnerAffiliateCards />
       </main>
     </div>
   );
@@ -6628,6 +7081,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import AffiliateGearSection from "@/components/AffiliateGearSection";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 
@@ -6921,12 +7375,532 @@ export default function NoticeOfIntentGenerator() {
 
         {/* Back-Office Lien & Document Processing Supplies */}
         <AffiliateGearSection context="lien_office" />
+        <PartnerAffiliateCards />
       </main>
     </div>
   );
 }
 
 --- END FILE: app/tools/notice-of-intent-to-lien/page.tsx ---
+
+--- START FILE: app/tools/pay-if-paid-checker/page.tsx ---
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
+import AffiliateGearSection from "@/components/AffiliateGearSection";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
+import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
+
+type Flag = { level: "HIGH" | "MEDIUM" | "LOW"; title: string; why: string; fix: string };
+
+function analyzeClause(text: string): { risk: string; summary: string; flags: Flag[] } {
+  const t = text.toLowerCase();
+  const flags: Flag[] = [];
+
+  const has = (...terms: string[]) => terms.some((term) => t.includes(term));
+
+  if (has("pay if paid", "pay-if-paid", "paid by owner", "when, and only when", "only when paid", "contingent upon payment", "condition precedent")) {
+    flags.push({
+      level: "HIGH",
+      title: "Pay-if-paid (contingent payment) language",
+      why: "This wording can make your right to be paid depend on the owner paying the GC — shifting owner-payment risk onto you. Courts enforce it in some states and reject it in others, and the exact words matter enormously.",
+      fix: "Ask to replace it with pay-when-paid timing language (a reasonable-time promise, not a condition) plus a long-stop payment date. Have construction counsel review before signing.",
+    });
+  }
+  if (has("pay when paid", "within a reasonable time", "after receipt of payment")) {
+    flags.push({
+      level: "MEDIUM",
+      title: "Pay-when-paid timing language",
+      why: "Pay-when-paid usually only sets timing, but without a deadline the GC can stretch payment indefinitely while claiming the owner hasn't paid.",
+      fix: "Pin down a number of days after your pay app and an outside (long-stop) date by which you are paid regardless of owner status.",
+    });
+  }
+  if (has("retainage", "retention", "withhold")) {
+    flags.push({
+      level: "MEDIUM",
+      title: "Retainage withholding",
+      why: "Retainage protects the GC/owner, but the clause should state the percentage, the release trigger (substantial completion? final acceptance?), and a release deadline. Vague retainage becomes months-long interest-free financing.",
+      fix: "Specify %, release event, and days-to-release. Except retainage on every waiver until funds clear.",
+    });
+  }
+  if (has("waiv", "release of lien", "waiver of lien")) {
+    flags.push({
+      level: "HIGH",
+      title: "Waiver / release language",
+      why: "Advance or unconditional waiver language can surrender lien and bond rights before you are paid. A final waiver that doesn't except retainage and unbilled extras is especially dangerous.",
+      fix: "Use conditional waivers tied to cleared funds, list exceptions (retainage, unbilled change orders, unpaid prior draws), and never sign unconditional forms before the check clears.",
+    });
+  }
+  if (has("indemnif", "hold harmless")) {
+    flags.push({
+      level: "HIGH",
+      title: "Indemnification / hold harmless",
+      why: "Broad-form indemnity can make you pay for the GC's or owner's negligence. Many states void indemnity for the indemnitee's own sole negligence, but the clause still needs review.",
+      fix: "Limit indemnity to claims caused by your work, add comparative-fault language, and confirm your insurance program matches what you promised.",
+    });
+  }
+  if (has("no damages for delay", "no delay damages", "consequential")) {
+    flags.push({
+      level: "MEDIUM",
+      title: "No-damages-for-delay / consequential damages bar",
+      why: "You may absorb extended-overhead and acceleration costs caused by owner/GC delays with no recovery path stated in the clause.",
+      fix: "Carve out delays caused by the GC/owner, require written notice of delay events, and price the risk if the bar stays.",
+    });
+  }
+  if (has("change order", "extra work", "written authorization")) {
+    flags.push({
+      level: "MEDIUM",
+      title: "Change-order notice trap",
+      why: "Short notice windows (e.g., 7–14 days) and 'no written authorization, no pay' rules are enforced often. Verbal direction without paperwork is the classic unpaid-extra trap.",
+      fix: "Calendar the notice window on day one, confirm direction in writing same-day, and log every extra with cost backup.",
+    });
+  }
+  if (has("termination for convenience", "terminate for convenience")) {
+    flags.push({
+      level: "MEDIUM",
+      title: "Termination for convenience",
+      why: "Convenience termination usually limits recovery to work performed plus demobilization — lost profit on unperformed work is typically excluded.",
+      fix: "Confirm demobilization and restocking are covered, and keep cost records current so recovery is provable.",
+    });
+  }
+  if (has("liquidated damages", "per day", "per calendar day")) {
+    flags.push({
+      level: "MEDIUM",
+      title: "Liquidated damages",
+      why: "LDs flow downhill to subs in the prime contract, sometimes without the sub controlling the schedule. Check the rate, cap, and whose delay triggers them.",
+      fix: "Cap your LD exposure, tie it to your scope's delay only, and require notice before LDs are assessed.",
+    });
+  }
+  if (has("prompt payment", "late payment", "interest")) {
+    flags.push({
+      level: "LOW",
+      title: "Payment-timing protections present",
+      why: "Prompt-payment or interest language is a positive signal — but check whether it actually applies to your tier and whether it has teeth (automatic interest vs. discretionary).",
+      fix: "Confirm the days-to-pay, interest rate, and that the clause covers retainage release as well as progress payments.",
+    });
+  }
+
+  const risk =
+    flags.some((f) => f.level === "HIGH") ? "HIGH" : flags.some((f) => f.level === "MEDIUM") ? "MEDIUM" : flags.length ? "LOW–MEDIUM" : "NO CLEAR FLAGS";
+  const summary =
+    flags.length === 0
+      ? "No common trap phrases were detected in the text provided. That does not mean the clause is safe — paste the full payment, retainage, waiver, and change-order sections for a complete picture."
+      : `Detected ${flags.length} item(s) worth a closer look. The highest-risk items are listed first. This free check covers one clause; Pro's AI scanner reviews the full subcontract.`;
+  return { risk, summary, flags };
+}
+
+export default function PayIfPaidCheckerPage() {
+  const [clause, setClause] = useState(
+    "Contractor shall pay Subcontractor within sixty (60) days after receipt of payment from Owner for each Application for Payment. Payment is expressly conditioned upon Contractor's receipt of payment from Owner. Contractor shall withhold ten percent (10%) retainage until substantial completion and final acceptance. Subcontractor waives any lien rights arising from this work."
+  );
+  const [stateCode, setStateCode] = useState("SC");
+  const [result, setResult] = useState<ReturnType<typeof analyzeClause> | null>(null);
+  const [recipientEmail, setRecipientEmail] = useState("");
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [emailStatus, setEmailStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const states = Object.values(STATE_LIEN_RULES).sort((a, b) => a.name.localeCompare(b.name));
+  const selectedState = STATE_LIEN_RULES[stateCode] || states[0];
+
+  const handleCheck = () => {
+    if (clause.trim().length < 30) {
+      alert("Please paste at least one full clause (minimum 30 characters).");
+      return;
+    }
+    setResult(analyzeClause(clause));
+  };
+
+  const handleEmailCopy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailStatus(null);
+    if (!recipientEmail.includes("@")) { setEmailStatus({ ok: false, msg: "Enter a valid email address." }); return; }
+    setSendingEmail(true);
+    try {
+      const res = await fetch("/api/send-document-copy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: recipientEmail,
+          documentType: "Pay-If-Paid Clause Check",
+          stateCode: selectedState.code,
+          stateName: selectedState.name,
+          claimantName: "",
+          counterpartyName: "",
+          projectLocation: "",
+          amount: "0.00",
+          referenceDate: "",
+          filingWindowDays: selectedState.lienFilingDays,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) setEmailStatus({ ok: false, msg: data.error || "Could not send email." });
+      else { setEmailStatus({ ok: true, msg: "Sent! Check your inbox for your saved record and deadline guide." }); setRecipientEmail(""); }
+    } catch { setEmailStatus({ ok: false, msg: "Network error sending email." }); }
+    finally { setSendingEmail(false); }
+  };
+
+  const levelCls = (l: string) =>
+    l === "HIGH" ? "bg-rose-500/15 text-rose-300 border-rose-500/40" :
+    l === "MEDIUM" ? "bg-amber-500/15 text-amber-300 border-amber-500/40" :
+    "bg-emerald-500/15 text-emerald-300 border-emerald-500/40";
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50 print:hidden">
+        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
+          <Link href="/" className="font-extrabold text-xl tracking-tight text-white">Sub<span className="text-amber-500">Shield</span>HQ</Link>
+          <div className="flex items-center gap-4 text-xs">
+            <Link href="/tools/contract-red-flag-scanner" className="text-slate-300 hover:text-white transition hidden sm:inline">Full AI Scanner (Pro)</Link>
+            <Link href="/tools" className="text-slate-300 hover:text-white transition hidden md:inline">All Tools</Link>
+            <Link href="/" className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold transition">← Home</Link>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 py-10 flex-1 w-full space-y-8">
+        <div className="space-y-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-amber-500">Contract Risk Check — Free</span>
+          <h1 className="text-3xl sm:text-4xl font-extrabold text-white">Pay-If-Paid Clause Checker</h1>
+          <p className="text-slate-400 text-sm max-w-3xl">
+            Paste one payment clause from a subcontract and instantly flag pay-if-paid traps, retainage terms, waiver language, and other red flags in plain English. Educational only — not legal advice.
+          </p>
+        </div>
+
+        <div className="bg-amber-950/40 border border-amber-500/40 rounded-xl p-4 text-amber-200 text-xs sm:text-sm">
+          <strong>Pay-if-paid vs. pay-when-paid matters:</strong> “when paid” usually sets timing; “if paid” / “conditioned on receipt” can make payment contingent on the owner paying the GC. Enforceability varies sharply by state — have construction counsel review before you sign.
+        </div>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 uppercase mb-1.5">Project State</label>
+            <select value={stateCode} onChange={(e) => setStateCode(e.target.value)} className="w-full sm:w-72 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500">
+              {states.map((s) => <option key={s.code} value={s.code}>{s.name} ({s.code})</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 uppercase mb-1.5">Paste the payment / retainage clause</label>
+            <textarea rows={7} value={clause} onChange={(e) => setClause(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-3 text-sm text-white focus:outline-none focus:border-amber-500" placeholder="Paste one subcontract paragraph here…" />
+          </div>
+          <button type="button" onClick={handleCheck} className="w-full sm:w-auto px-8 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm transition">
+            Check This Clause Free →
+          </button>
+          <p className="text-[11px] text-slate-500">Runs instantly in your browser on the text you paste. For a full-subcontract AI scan with suggested redline language, use the Pro scanner below.</p>
+        </div>
+
+        {result ? (
+          <section className="space-y-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-2">
+              <div className="flex items-center gap-3 flex-wrap">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-slate-400">Overall risk:</span>
+                <span className={`inline-block text-xs font-extrabold px-3 py-1 rounded-full border ${levelCls(result.risk.startsWith("HIGH") ? "HIGH" : result.risk.startsWith("MEDIUM") ? "MEDIUM" : "LOW")}`}>{result.risk}</span>
+                <span className="text-xs text-slate-500">{selectedState.name} ({selectedState.code}) · {selectedState.lienFilingDays}-day lien window</span>
+              </div>
+              <p className="text-sm text-slate-300">{result.summary}</p>
+            </div>
+            {result.flags.map((f) => (
+              <article key={f.title} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-2">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded-full border ${levelCls(f.level)}`}>{f.level}</span>
+                  <h3 className="text-sm font-bold text-white">{f.title}</h3>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed"><strong className="text-white">Why it matters:</strong> {f.why}</p>
+                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed"><strong className="text-amber-400">Practical move:</strong> {f.fix}</p>
+              </article>
+            ))}
+          </section>
+        ) : null}
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
+          <h3 className="text-sm font-extrabold text-white">Email Me This Check + My {selectedState.code} Deadline Guide (Free)</h3>
+          <form onSubmit={handleEmailCopy} className="flex flex-col sm:flex-row gap-2">
+            <input type="email" required placeholder="you@company.com" value={recipientEmail} onChange={(e) => setRecipientEmail(e.target.value)} className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-amber-500" />
+            <button type="submit" disabled={sendingEmail} className="px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs transition disabled:opacity-50">{sendingEmail ? "Sending..." : "Email My Copy"}</button>
+          </form>
+          {emailStatus ? <p className={`text-xs ${emailStatus.ok ? "text-emerald-400" : "text-rose-400"}`}>{emailStatus.msg}</p> : null}
+        </div>
+
+        <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/30 border border-amber-500/40 rounded-xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5">
+          <div className="space-y-1.5">
+            <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">Go Deeper with Pro • $19/mo or $179/yr</span>
+            <h2 className="text-base font-extrabold text-white">Scan the Full Subcontract with the AI Red-Flag Scanner</h2>
+            <p className="text-xs text-slate-300 leading-relaxed">Pro reviews the whole agreement, suggests counter-language, saves jobs by state, and adds 14/7/2-day lien-cutoff alerts for up to 30 active jobs.</p>
+          </div>
+          <div className="flex flex-col gap-2 shrink-0 w-full sm:w-auto">
+            <Link href="/tools/contract-red-flag-scanner" className="px-5 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs uppercase tracking-wider text-center transition">Open Pro Scanner →</Link>
+            <a href={STRIPE_PRO_ANNUAL_URL} className="px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs uppercase tracking-wider text-center transition">Annual $179/yr — Save ~21%</a>
+            <a href={STRIPE_PRO_MONTHLY_URL} className="text-center text-[11px] text-slate-400 hover:text-white underline">or $19/month monthly</a>
+          </div>
+        </div>
+
+        <AffiliateGearSection context="estimating" />
+        <PartnerAffiliateCards />
+      </main>
+      <footer className="border-t border-slate-800 py-8 px-4 text-center text-xs text-slate-500">
+        <p>© {new Date().getFullYear()} SubShieldHQ. Informational tools only; not legal advice. Have construction counsel review clauses before signing.</p>
+      </footer>
+    </div>
+  );
+}
+
+--- END FILE: app/tools/pay-if-paid-checker/page.tsx ---
+
+--- START FILE: app/tools/retainage-release-letter/page.tsx ---
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
+import AffiliateGearSection from "@/components/AffiliateGearSection";
+import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
+import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
+
+function money(n: number): string {
+  return n.toLocaleString("en-US", { style: "currency", currency: "USD" });
+}
+function parseMoney(s: string): number {
+  const n = Number(String(s).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
+function addDays(iso: string, days: number): string {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-").map(Number);
+  if (!y || !m || !d) return "";
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() + days);
+  return dt.toISOString().split("T")[0];
+}
+
+export default function RetainageReleaseLetterPage() {
+  const [companyName, setCompanyName] = useState("");
+  const [gcName, setGcName] = useState("");
+  const [ownerName, setOwnerName] = useState("");
+  const [projectName, setProjectName] = useState("");
+  const [contractAmount, setContractAmount] = useState("250000");
+  const [retainagePercent, setRetainagePercent] = useState("10");
+  const [retainageHeld, setRetainageHeld] = useState("");
+  const [substantialCompletion, setSubstantialCompletion] = useState("");
+  const [stateCode, setStateCode] = useState("SC");
+  const [legalAccepted, setLegalAccepted] = useState(false);
+  const [recipientEmail, setRecipientEmail] = useState("");
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [emailStatus, setEmailStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const states = Object.values(STATE_LIEN_RULES).sort((a, b) => a.name.localeCompare(b.name));
+  const selectedState = STATE_LIEN_RULES[stateCode] || states[0];
+
+  const contractNum = parseMoney(contractAmount);
+  const pct = Math.min(100, Math.max(0, parseMoney(retainagePercent)));
+  const computedHeld = (contractNum * pct) / 100;
+  const heldNum = retainageHeld.trim() ? parseMoney(retainageHeld) : computedHeld;
+  const lienCutoff = substantialCompletion ? addDays(substantialCompletion, selectedState.lienFilingDays) : "";
+
+  const checklist = useMemo(
+    () => [
+      "Confirm substantial completion / final acceptance in writing (punch-list sign-off).",
+      "Reconcile the final pay application: contract + approved change orders − prior payments − retainage held.",
+      "Attach the conditional final waiver that expressly excepts retainage until funds clear.",
+      "Send the release request by a trackable method (email + certified mail) and keep the receipt.",
+      `Calendar the ${selectedState.code} lien cutoff (${selectedState.lienFilingDays} days from last furnishing/completion) — retainage disputes often outlive it.`,
+      "Follow up on a schedule (e.g., 7 / 14 / 30 days) and document every promise to pay.",
+    ],
+    [selectedState]
+  );
+
+  const handlePrint = () => {
+    if (!legalAccepted) {
+      alert("Please check the self-help acknowledgment before printing or saving your PDF.");
+      return;
+    }
+    window.print();
+  };
+
+  const handleEmailCopy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailStatus(null);
+    if (!recipientEmail.includes("@")) {
+      setEmailStatus({ ok: false, msg: "Enter a valid email address." });
+      return;
+    }
+    setSendingEmail(true);
+    try {
+      const res = await fetch("/api/send-document-copy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: recipientEmail,
+          documentType: "Retainage Release Request Letter",
+          stateCode: selectedState.code,
+          stateName: selectedState.name,
+          claimantName: companyName,
+          counterpartyName: gcName,
+          projectLocation: projectName,
+          amount: String(heldNum.toFixed(2)),
+          referenceDate: substantialCompletion,
+          filingWindowDays: selectedState.lienFilingDays,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setEmailStatus({ ok: false, msg: data.error || "Could not send email." });
+      } else {
+        setEmailStatus({
+          ok: true,
+          msg: data.cutoffDate
+            ? `Sent! Your estimated ${selectedState.code} lien cutoff (${data.cutoffDate}) is in your email.`
+            : "Sent! Check your inbox for your saved record.",
+        });
+        setRecipientEmail("");
+      }
+    } catch {
+      setEmailStatus({ ok: false, msg: "Network error sending email." });
+    } finally {
+      setSendingEmail(false);
+    }
+  };
+
+  const inputCls =
+    "w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500";
+  const labelCls = "block text-xs font-semibold text-slate-300 uppercase mb-1.5";
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+      <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50 print:hidden">
+        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
+          <Link href="/" className="font-extrabold text-xl tracking-tight text-white">
+            Sub<span className="text-amber-500">Shield</span>HQ
+          </Link>
+          <div className="flex items-center gap-4 text-xs">
+            <Link href="/tools" className="text-slate-300 hover:text-white transition hidden sm:inline">All Tools</Link>
+            <Link href="/lien-deadlines" className="text-slate-300 hover:text-white transition hidden md:inline">State Deadlines</Link>
+            <Link href="/" className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold transition">← Home</Link>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-10 flex-1 w-full space-y-8">
+        <div className="print:hidden space-y-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-amber-500">Closeout &amp; Retainage</span>
+          <h1 className="text-3xl sm:text-4xl font-extrabold text-white">Retainage Release Letter Generator</h1>
+          <p className="text-slate-400 text-sm max-w-3xl">
+            Free retainage release request letter for subcontractors — with the amount held calculated for you and a closeout checklist. Educational template only; not legal advice.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4 print:hidden">
+            <div><label className={labelCls}>Your Company Name</label><input className={inputCls} placeholder="e.g. Palmetto Concrete LLC" value={companyName} onChange={(e) => setCompanyName(e.target.value)} /></div>
+            <div><label className={labelCls}>General Contractor / Customer</label><input className={inputCls} placeholder="e.g. Summit General Contractors" value={gcName} onChange={(e) => setGcName(e.target.value)} /></div>
+            <div><label className={labelCls}>Property Owner (optional)</label><input className={inputCls} placeholder="e.g. Main Street Retail Holdings LLC" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} /></div>
+            <div><label className={labelCls}>Project Name &amp; Location</label><input className={inputCls} placeholder="e.g. 450 Commerce Blvd, Greenville, SC" value={projectName} onChange={(e) => setProjectName(e.target.value)} /></div>
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className={labelCls}>Contract Amount ($)</label><input className={inputCls} value={contractAmount} onChange={(e) => setContractAmount(e.target.value)} /></div>
+              <div><label className={labelCls}>Retainage % Held</label><input className={inputCls} value={retainagePercent} onChange={(e) => setRetainagePercent(e.target.value)} /></div>
+            </div>
+            <div>
+              <label className={labelCls}>Retainage Actually Held ($) — leave blank to calculate</label>
+              <input className={inputCls} placeholder={money(computedHeld)} value={retainageHeld} onChange={(e) => setRetainageHeld(e.target.value)} />
+              <p className="text-[11px] text-slate-500 mt-1">Calculated: {money(computedHeld)} ({pct}% of {money(contractNum)}). Amount requested below: <strong className="text-amber-400">{money(heldNum)}</strong></p>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelCls}>Project State</label>
+                <select className={inputCls} value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
+                  {states.map((s) => <option key={s.code} value={s.code}>{s.name} ({s.code})</option>)}
+                </select>
+              </div>
+              <div><label className={labelCls}>Substantial Completion</label><input type="date" className={inputCls} value={substantialCompletion} onChange={(e) => setSubstantialCompletion(e.target.value)} /></div>
+            </div>
+            {lienCutoff ? (
+              <p className="text-xs text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded-lg p-3">
+                Estimated {selectedState.code} lien cutoff: <strong>{lienCutoff}</strong> ({selectedState.lienFilingDays} days). Verify the trigger date under {selectedState.statutoryNoticeName}.
+              </p>
+            ) : null}
+
+            <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
+              <input type="checkbox" checked={legalAccepted} onChange={(e) => setLegalAccepted(e.target.checked)} className="mt-0.5 accent-amber-500" />
+              <span>I acknowledge SubShieldHQ is a self-help software tool, not a law firm, and I am responsible for verifying contract terms and state law before sending.</span>
+            </label>
+            <button type="button" onClick={handlePrint} disabled={!legalAccepted} className={`w-full py-3 rounded-lg font-bold text-sm transition ${legalAccepted ? "bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer" : "bg-slate-800 text-slate-500 cursor-not-allowed"}`}>
+              Print / Save Letter as PDF
+            </button>
+
+            <form onSubmit={handleEmailCopy} className="pt-4 border-t border-slate-800 space-y-2.5">
+              <label className="block text-xs font-bold text-slate-200">Email Me a Record + {selectedState.code} Cutoff Date (Free)</label>
+              <div className="flex gap-2">
+                <input type="email" required placeholder="you@company.com" value={recipientEmail} onChange={(e) => setRecipientEmail(e.target.value)} className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500" />
+                <button type="submit" disabled={sendingEmail} className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs transition cursor-pointer disabled:opacity-50">{sendingEmail ? "Sending..." : "Email Copy"}</button>
+              </div>
+              {emailStatus ? <p className={`text-xs ${emailStatus.ok ? "text-emerald-400" : "text-rose-400"}`}>{emailStatus.msg}</p> : null}
+            </form>
+          </div>
+
+          <div className="lg:col-span-7 space-y-4">
+            <div className="bg-white text-slate-900 rounded-xl p-8 sm:p-10 shadow-xl font-serif text-sm leading-relaxed space-y-5">
+              <div className="text-center border-b-2 border-slate-900 pb-4">
+                <h2 className="text-lg font-bold tracking-wide uppercase">Retainage Release Request</h2>
+                <p className="text-xs text-slate-600 mt-1">{companyName || "[Your Company Name]"} · {projectName || "[Project Name & Location]"}</p>
+              </div>
+              <p>Dear {gcName || "[General Contractor]"},</p>
+              <p>
+                Our subcontract for <strong>{projectName || "[Project]"}</strong> (contract amount {money(contractNum)}) has reached substantial completion on <strong>{substantialCompletion || "[date]"}</strong>. Retainage of {pct}% was withheld, totaling <strong>{money(heldNum)}</strong>.
+              </p>
+              <p>
+                Please release the retained amount of <strong>{money(heldNum)}</strong> within the payment period stated in our subcontract, together with any final payment reconciliation for approved change orders. We will promptly provide a conditional final waiver expressly excepting retainage until the funds clear, plus any closeout documents your team requires (final affidavit, consent of surety if applicable, and updated schedule of values).
+              </p>
+              <p>
+                If any portion is being withheld, please identify the specific basis and amount in writing so we can cure any deficiency. Please confirm receipt and the expected release date.
+              </p>
+              <p>Thank you for closing this job out promptly.</p>
+              <div className="pt-6 grid grid-cols-2 gap-8 text-xs">
+                <div><div className="border-b border-slate-900 h-8"></div><p className="mt-1 font-bold">{companyName || "Authorized Signature"}</p><p className="text-slate-600">Date</p></div>
+                <div><div className="border-b border-slate-900 h-8"></div><p className="mt-1 font-bold">{ownerName || "[Owner, if applicable]"}</p><p className="text-slate-600">Acknowledged (optional)</p></div>
+              </div>
+              <div className="pt-4 border-t border-slate-200 text-[10px] text-slate-500 font-sans">
+                Self-help template generated via SubShieldHQ. Informational resource only; does not constitute legal advice. Review against your subcontract and {selectedState.name} law before sending.
+              </div>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3 print:hidden">
+              <h3 className="text-sm font-extrabold text-white">Closeout Checklist — {selectedState.name} ({selectedState.code})</h3>
+              <ul className="space-y-2">
+                {checklist.map((item) => (
+                  <li key={item} className="flex gap-2.5 text-xs sm:text-sm text-slate-300">
+                    <span className="text-amber-400 font-bold">✓</span><span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="text-xs text-slate-500">
+                State guide: <Link href={`/lien-deadlines/${selectedState.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`} className="text-amber-400 hover:underline">{selectedState.name} lien deadlines →</Link>
+              </p>
+            </div>
+
+            <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/30 border border-amber-500/40 rounded-xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5 print:hidden">
+              <div className="space-y-1.5">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">SubShield Pro • $19/mo or $179/yr</span>
+                <h2 className="text-base font-extrabold text-white">Save This Job &amp; Never Lose Retainage to a Missed Cutoff</h2>
+                <p className="text-xs text-slate-300 leading-relaxed">Pro saves the job and tracks retainage + lien deadlines with automated 14-day, 7-day, and 2-day alerts across up to 30 active jobs.</p>
+              </div>
+              <div className="flex flex-col gap-2 shrink-0 w-full sm:w-auto">
+                <a href={STRIPE_PRO_MONTHLY_URL} className="px-5 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs uppercase tracking-wider text-center transition">Activate Pro ($19/mo) →</a>
+                <a href={STRIPE_PRO_ANNUAL_URL} className="px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold text-xs uppercase tracking-wider text-center transition">Annual $179/yr — Save ~21%</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <AffiliateGearSection context="lien_office" />
+        <PartnerAffiliateCards />
+      </main>
+      <footer className="border-t border-slate-800 py-8 px-4 text-center text-xs text-slate-500 print:hidden">
+        <p>© {new Date().getFullYear()} SubShieldHQ. Informational tools only; not legal advice.</p>
+      </footer>
+    </div>
+  );
+}
+
+--- END FILE: app/tools/retainage-release-letter/page.tsx ---
 
 --- START FILE: components/AffiliateGearSection.tsx ---
 import { getContextualAffiliateLinks } from "@/lib/affiliateLinks";
@@ -7004,6 +7978,144 @@ export default function AffiliateGearSection({
 }
 
 --- END FILE: components/AffiliateGearSection.tsx ---
+
+--- START FILE: components/PartnerAffiliateCards.tsx ---
+import Link from "next/link";
+
+/**
+ * Direct (non-Impact) affiliate partner cards.
+ * URLs link to the public partner-program pages. Replace with tracked
+ * affiliate links after approval (see AFFILIATE_APPLICATIONS.md).
+ * Payout language mirrors each program's own published terms — no
+ * earnings are promised or guaranteed.
+ */
+export interface PartnerAffiliate {
+  name: string;
+  badge: string;
+  blurb: string;
+  cta: string;
+  url: string;
+  note?: string;
+}
+
+export const PARTNER_AFFILIATES: PartnerAffiliate[] = [
+  {
+    name: "Presuo",
+    badge: "Takeoff & Estimating",
+    blurb:
+      "AI takeoff and estimating software built for specialty trades. Up to 40% recurring commission for up to 24 months for approved partners.",
+    cta: "See the Presuo Partner Program",
+    url: "https://presuo.com/en/partners-program",
+  },
+  {
+    name: "Tendermeister",
+    badge: "Bids & Estimating",
+    blurb:
+      "Estimating and bid management for contractors. 25% recurring commission for 12 months on paid invoices for approved partners.",
+    cta: "See the Tendermeister Partner Program",
+    url: "https://tendermeister.com/us_en/partner/",
+  },
+  {
+    name: "Square Takeoff",
+    badge: "Digital Takeoff",
+    blurb:
+      "Digital takeoff software with a branded partner portal. 20% commission each month a referred customer stays subscribed, up to one year.",
+    cta: "See the Square Takeoff Partner Program",
+    url: "https://squaretakeoff.com/blog/construction-software-referral-partner-program/",
+  },
+  {
+    name: "ContractorTools",
+    badge: "Contractor Software",
+    blurb:
+      "Back-office and operations tools for contractors. 20% of subscription revenue during the first 12 months; referred clients get two free months.",
+    cta: "See the ContractorTools Affiliate Program",
+    url: "https://contractortools.com/affiliate",
+  },
+  {
+    name: "We Insure Things",
+    badge: "Contractor Insurance",
+    blurb:
+      "Contractor insurance placed through licensed producers. Licensed producers receive 30% of new-business commission received; unlicensed partners receive $100 per eligible referral or the state maximum if lower. Licensing and eligibility rules apply.",
+    cta: "See the We Insure Things Partner Program",
+    url: "https://weinsurethings.com/partners/",
+    note: "Insurance referrals are subject to state licensing rules. SubShieldHQ does not provide insurance advice.",
+  },
+];
+
+export default function PartnerAffiliateCards({
+  title = "Tools Contractors Use Alongside SubShieldHQ",
+  subtitle = "Direct partner programs for takeoff, estimating, and contractor coverage. SubShieldHQ may earn a commission when you join through these links — at no extra cost to you.",
+  partners = PARTNER_AFFILIATES,
+}: {
+  title?: string;
+  subtitle?: string;
+  partners?: PartnerAffiliate[];
+}) {
+  return (
+    <section className="space-y-4 print:hidden">
+      <div className="space-y-1.5">
+        <span className="text-xs font-semibold uppercase tracking-wider text-amber-500">
+          Partner Software &amp; Services
+        </span>
+        <h2 className="text-xl font-extrabold text-white">{title}</h2>
+        <p className="text-xs sm:text-sm text-slate-400 max-w-3xl leading-relaxed">
+          {subtitle}
+        </p>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+        {partners.map((p) => (
+          <div
+            key={p.name}
+            className="bg-slate-950 border border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4 hover:border-slate-700 transition"
+          >
+            <div className="space-y-1.5">
+              <span className="inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                {p.badge}
+              </span>
+              <h3 className="text-sm font-bold text-white leading-snug">{p.name}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{p.blurb}</p>
+              {p.note ? (
+                <p className="text-[11px] text-slate-500 leading-relaxed">{p.note}</p>
+              ) : null}
+            </div>
+            <div>
+              <a
+                href={p.url}
+                target="_blank"
+                rel="nofollow sponsored noopener"
+                className="inline-block w-full text-center px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-amber-500 text-slate-200 hover:text-slate-950 border border-slate-700 hover:border-amber-500 font-bold text-xs transition"
+              >
+                {p.cta} →
+              </a>
+            </div>
+          </div>
+        ))}
+        <div className="bg-slate-950 border border-dashed border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-1.5">
+            <span className="inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+              Also Useful
+            </span>
+            <h3 className="text-sm font-bold text-white leading-snug">
+              Keep Your Deadlines Covered Free
+            </h3>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Generate a conditional waiver or check your state lien deadline
+              before the next pay app goes out.
+            </p>
+          </div>
+          <Link
+            href="/lien-deadlines"
+            className="inline-block w-full text-center px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-amber-400 border border-slate-700 font-bold text-xs transition"
+          >
+            Check State Lien Deadlines →
+          </Link>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+--- END FILE: components/PartnerAffiliateCards.tsx ---
 
 --- START FILE: components/StateLienCalculator.tsx ---
 "use client";
@@ -8088,6 +9200,24 @@ export function getContextualAffiliateLinks(options?: {
 }
 
 --- END FILE: lib/affiliateLinks.ts ---
+
+--- START FILE: lib/billing.ts ---
+// SubShield Pro billing links (Stripe Payment Links, live mode).
+// Monthly: $19/mo — existing link, unchanged.
+// Annual: $179/yr — created in Phase 1 (price_1UsHmeExAhyImJqskqgmcA7H on
+// prod_VL1sA7q3oEoRZt, lookup_key=subshield_pro_annual, plink_1UsHmjExAhyImJqs4DWLRaL8).
+export const STRIPE_PRO_MONTHLY_URL =
+  "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
+export const STRIPE_PRO_ANNUAL_URL =
+  "https://buy.stripe.com/28EcN54xH2oBddy3pL2VG03";
+
+// Back-compat alias used across existing pages.
+export const STRIPE_PRO_URL = STRIPE_PRO_MONTHLY_URL;
+
+export const PRO_MONTHLY_PRICE_ID = "price_1UKLogExAhyImJqsiov3pXFy";
+export const PRO_ANNUAL_PRICE_ID = "price_1UsHmeExAhyImJqskqgmcA7H";
+
+--- END FILE: lib/billing.ts ---
 
 --- START FILE: lib/commercialContractRules.ts ---
 export interface StateContractRule {
