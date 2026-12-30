@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-
+// gemini-2.5-flash is deprecated by Google and auto-routes to gemini-3.5-flash-lite.
+// Use the current stable free-tier model directly (free of charge on the Free tier).
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 export async function POST(req: Request) {
   try {
     const authHeader = req.headers.get("authorization");
@@ -117,7 +119,7 @@ ${trimmedClause}
 """`;
 
     const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${geminiApiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
