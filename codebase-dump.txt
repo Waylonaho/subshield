@@ -19,6 +19,7 @@
   - app/api/cron/lead-nurture/route.ts
   - app/api/events/route.ts
   - app/api/leads/route.ts
+  - app/api/projects/route.ts
   - app/api/send-document-copy/route.ts
   - app/api/unsubscribe/route.ts
   - app/api/webhooks/stripe/route.ts
@@ -975,7 +976,7 @@ export default function Home() {
               </h2>
               <p className="text-slate-300 text-sm mb-6 leading-relaxed">
                 Never forfeit an unpaid invoice over a missed notice window. Track
-                up to 30 active jobs across all 50 states with automatic countdown alarms plus unlimited AI GC Subcontract Red-Flag scans.
+                up to 30 active jobs across all 50 states with automatic countdown alarms plus AI GC Subcontract Red-Flag scans (fair-use hourly limits apply).
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-4">
@@ -1357,9 +1358,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Affiliate Disclosure | SubShieldHQ",
+  title: "Affiliate Disclosure",
   description:
     "How SubShieldHQ partner and affiliate links work, when we may earn a commission, and how recommendations are chosen.",
+  openGraph: {
+    title: "Affiliate Disclosure | SubShieldHQ",
+    description: "How SubShieldHQ partner and affiliate links work and when we may earn a commission.",
+    url: "https://www.subshieldhq.com/affiliate-disclosure",
+    siteName: "SubShieldHQ",
+    locale: "en_US",
+    type: "website",
+  },
   alternates: { canonical: "/affiliate-disclosure" },
 };
 
@@ -1788,8 +1797,8 @@ export async function POST(req: NextRequest) {
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
-import { Resend } from "resend";
-import { esc, unsubscribeUrl } from "@/lib/emailSafety";
+import { esc, unsubscribeUrl, unsubscribeConfigured } from "@/lib/emailSafety";
+import { getEntitlement } from "@/lib/entitlement";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -1807,13 +1816,6 @@ function supabaseAdmin() {
   return _admin;
 }
 
-// Lazy Resend client: constructor throws without a key at build-time collection.
-let _resend: Resend | null = null;
-function resendClient(): Resend {
-  if (!_resend) _resend = new Resend(process.env.RESEND_API_KEY || "re_placeholder_build_only");
-  return _resend;
-}
-
 function diffDaysFromToday(isoDateStr: string): number {
   const [y, m, d] = isoDateStr.split("-").map(Number);
   const target = new Date(y, m - 1, d);
@@ -1822,20 +1824,129 @@ function diffDaysFromToday(isoDateStr: string): number {
   return Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-function todayIso(): string {
-  const t = new Date();
-  const m = String(t.getMonth() + 1).padStart(2, "0");
-  const d = String(t.getDate()).padStart(2, "0");
-  return `${t.getFullYear()}-${m}-${d}`;
-}
-
-async function isSuppressed(email: string): Promise<boolean> {
-  const { data } = await supabaseAdmin()
+/**
+ * FAIL CLOSED suppression check: any lookup error means "stop — do not send".
+ * Returns true only when the address is positively NOT suppressed.
+ */
+async function isSafeToSend(email: string): Promise<boolean> {
+  const { data, error } = await supabaseAdmin()
     .from("email_suppressions")
     .select("email")
     .eq("email", email)
     .maybeSingle();
-  return !!data;
+  if (error) {
+    console.error(`[deadline-alerts] suppression lookup failed for ${email}; NOT sending:`, error.message);
+    return false;
+  }
+  return !data;
+}
+
+const STALE_PENDING_MS = 60 * 60 * 1000; // reclaim crashed pending claims after 1h
+
+type ClaimOutcome = "send" | "skip" | "error";
+
+/**
+ * Durable claim for one reminder window. The dedupe key is window-based
+ * (project + deadline kind + window bucket) with NO run date, so catch-up
+ * runs can never repeat the same reminder on successive days.
+ * - new key            -> insert pending, we send
+ * - existing sent      -> skip (already delivered)
+ * - existing pending   -> skip unless stale (>1h, crashed), then reclaim
+ * - existing failed    -> retry: flip back to pending and send
+ * Rows are NEVER deleted; failures stay visible in the ledger.
+ */
+async function claimSend(uniqueKey: string, projectId: string, recipient: string, step: string): Promise<ClaimOutcome> {
+  const { error } = await supabaseAdmin().from("email_sends").insert({
+    unique_key: uniqueKey,
+    kind: "deadline",
+    project_id: projectId,
+    recipient,
+    sequence_step: step,
+    status: "pending",
+  });
+  if (!error) return "send";
+  if ((error as any).code !== "23505") {
+    console.error(`[deadline-alerts] claim insert failed ${uniqueKey}:`, error.message);
+    return "error";
+  }
+  const { data: row, error: readErr } = await supabaseAdmin()
+    .from("email_sends")
+    .select("status, created_at")
+    .eq("unique_key", uniqueKey)
+    .maybeSingle();
+  if (readErr || !row) {
+    console.error(`[deadline-alerts] claim row unreadable ${uniqueKey}; NOT sending`);
+    return "error";
+  }
+  if (row.status === "sent") return "skip";
+  if (row.status === "failed") {
+    const { data: upd, error: updErr } = await supabaseAdmin()
+      .from("email_sends")
+      .update({ status: "pending", error: null })
+      .eq("unique_key", uniqueKey)
+      .eq("status", "failed")
+      .select("unique_key");
+    if (updErr) return "error";
+    return upd && upd.length > 0 ? "send" : "skip";
+  }
+  // pending: only reclaim if stale (crashed mid-send). Resend Idempotency-Key
+  // (set to uniqueKey at send time) makes the reclaim safe against duplicates.
+  const age = Date.now() - new Date(row.created_at).getTime();
+  if (age > STALE_PENDING_MS) {
+    const { data: upd, error: updErr } = await supabaseAdmin()
+      .from("email_sends")
+      .update({ status: "pending", error: null })
+      .eq("unique_key", uniqueKey)
+      .eq("status", "pending")
+      .lt("created_at", new Date(Date.now() - STALE_PENDING_MS).toISOString())
+      .select("unique_key");
+    if (updErr) return "error";
+    return upd && upd.length > 0 ? "send" : "skip";
+  }
+  return "skip";
+}
+
+async function markSend(uniqueKey: string, status: "sent" | "failed", resendId: string | null, errMsg: string | null) {
+  const { error } = await supabaseAdmin()
+    .from("email_sends")
+    .update({
+      status,
+      resend_message_id: resendId,
+      error: errMsg,
+      sent_at: status === "sent" ? new Date().toISOString() : null,
+    })
+    .eq("unique_key", uniqueKey);
+  if (error) {
+    // Loud, never silent: the row stays pending and is reclaimable later;
+    // the provider Idempotency-Key prevents a duplicate delivery.
+    console.error(`[deadline-alerts] ledger ${status} update failed ${uniqueKey}:`, error.message);
+  }
+}
+
+/**
+ * Send via raw Resend API with Idempotency-Key = ledger unique_key.
+ * If a response is lost ambiguously, the retry carries the same key and
+ * Resend dedupes provider-side instead of delivering twice.
+ */
+async function sendViaResend(to: string, subject: string, text: string, idempotencyKey: string): Promise<{ id: string | null; error: string | null }> {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return { id: null, error: "RESEND_API_KEY is not configured" };
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({ from: "SubShield Alerts <alerts@subshieldhq.com>", to: [to], subject, text }),
+    });
+    const body: any = await res.json().catch(() => null);
+    if (!res.ok) return { id: null, error: `Resend HTTP ${res.status}: ${body?.message || body?.name || "send rejected"}` };
+    return { id: body?.id ?? null, error: null };
+  } catch (e: any) {
+    return { id: null, error: `Resend request threw: ${e?.message || String(e)}` };
+  }
 }
 
 export async function GET(req: Request) {
@@ -1844,33 +1955,22 @@ export async function GET(req: Request) {
   if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-
-  const { data: activeSubs, error: subErr } = await supabaseAdmin()
-    .from("subscriptions")
-    .select("email")
-    .eq("status", "active");
-
-  if (subErr) {
-    return NextResponse.json({ error: subErr.message }, { status: 500 });
+  if (!unsubscribeConfigured()) {
+    console.error("[deadline-alerts] unsubscribe secret not configured; refusing to run");
+    return NextResponse.json({ error: "Email configuration missing" }, { status: 500 });
   }
-  if (!activeSubs || activeSubs.length === 0) {
-    return NextResponse.json({ sent: 0, message: "No active subscribers" });
-  }
-
-  const proEmails = new Set(activeSubs.map((s: any) => String(s.email).toLowerCase()));
 
   const { data: projects, error: projErr } = await supabaseAdmin().from("projects").select("*");
   if (projErr) {
     return NextResponse.json({ error: projErr.message }, { status: 500 });
   }
-  if (!projects) {
-    return NextResponse.json({ sent: 0 });
+  if (!projects || projects.length === 0) {
+    return NextResponse.json({ sent: 0, message: "No tracked projects" });
   }
 
-  // Catch-up windows: an alert is due when days-left is exactly 14/7/2, OR when
-  // a prior exact-day run was missed (deadline in 13..8 -> send 14d overdue catch-up,
-  // 6..3 -> 7d catch-up, 1..0 -> 2d catch-up). The durable ledger keyed by
-  // (project, kind, window, local_date) guarantees exactly-once per window per day.
+  // Catch-up windows: an alert is due when days-left is exactly 14/7/2, OR
+  // when a prior exact-day run was missed (13..8 -> 14d catch-up, 6..3 -> 7d,
+  // 1..0 -> 2d). Window-based dedupe keys make each window fire at most once.
   const WINDOWS = [14, 7, 2];
   const dueWindow = (daysLeft: number): number | null => {
     if (WINDOWS.includes(daysLeft)) return daysLeft;
@@ -1883,7 +1983,18 @@ export async function GET(req: Request) {
   let emailsSent = 0;
   let failures = 0;
   let skippedDuplicates = 0;
-  const localDate = todayIso();
+  let skippedNotPro = 0;
+  let skippedSuppressed = 0;
+  const entitlementCache = new Map<string, boolean>();
+
+  const isProUser = async (userId: string, email: string): Promise<boolean> => {
+    const key = userId || email;
+    if (entitlementCache.has(key)) return entitlementCache.get(key)!;
+    // Single shared entitlement helper; fails closed on any DB error.
+    const ent = await getEntitlement(supabaseAdmin(), { userId: userId || null, email: email || null });
+    entitlementCache.set(key, ent.isPro);
+    return ent.isPro;
+  };
 
   const trySend = async (args: {
     projectId: string;
@@ -1893,80 +2004,85 @@ export async function GET(req: Request) {
     subject: string;
     text: string;
   }) => {
-    const uniqueKey = `project:${args.projectId}:${args.kind}:${args.window}:${localDate}`;
-    if (await isSuppressed(args.to)) return;
-    const { error: claimErr } = await supabaseAdmin().from("email_sends").insert({
-      unique_key: uniqueKey,
-      kind: "deadline",
-      project_id: args.projectId,
-      recipient: args.to,
-      sequence_step: `${args.kind}-${args.window}d`,
-      status: "pending",
-    });
-    if (claimErr) {
-      if ((claimErr as any).code === "23505") {
-        skippedDuplicates++;
+    // Window-based key: NO run date. One reminder per project/kind/window, ever.
+    const uniqueKey = `project:${args.projectId}:${args.kind}:${args.window}d`;
+    const step = `${args.kind}-${args.window}d`;
+    try {
+      if (!(await isSafeToSend(args.to))) {
+        // Either suppressed or lookup failed (fail closed). Distinguish in logs only.
+        skippedSuppressed++;
         return;
       }
+      const claim = await claimSend(uniqueKey, args.projectId, args.to, step);
+      if (claim === "skip") { skippedDuplicates++; return; }
+      if (claim === "error") { failures++; return; }
+
+      const unsub = unsubscribeUrl(args.to); // throws if unconfigured (checked above)
+      const r = await sendViaResend(
+        args.to,
+        args.subject,
+        `${args.text}\n\nUnsubscribe from SubShieldHQ email: ${unsub}`,
+        uniqueKey
+      );
+      if (r.error) {
+        failures++;
+        console.error(`[deadline-alerts] send failed ${uniqueKey}:`, r.error);
+        await markSend(uniqueKey, "failed", null, r.error.slice(0, 500)); // durable; retried next run
+        return;
+      }
+      await markSend(uniqueKey, "sent", r.id, null);
+      emailsSent++;
+    } catch (e: any) {
+      // One bad item must never abort the whole run or strand the claim:
+      // record the failure durably when we own a pending row.
       failures++;
-      console.error(`[deadline-alerts] claim failed ${uniqueKey}:`, claimErr.message);
-      return;
+      console.error(`[deadline-alerts] item failed ${uniqueKey}:`, e?.message || e);
+      try { await markSend(uniqueKey, "failed", null, String(e?.message || e).slice(0, 500)); } catch {}
     }
-    const r = await resendClient().emails.send({
-      from: "SubShield Alerts <alerts@subshieldhq.com>",
-      to: args.to,
-      subject: args.subject,
-      text: `${args.text}\n\nUnsubscribe from SubShieldHQ email: ${unsubscribeUrl(args.to)}`,
-    });
-    if (r.error) {
-      failures++;
-      console.error(`[deadline-alerts] send failed ${uniqueKey}:`, (r.error as any).message || r.error);
-      await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey);
-      return;
-    }
-    await supabaseAdmin()
-      .from("email_sends")
-      .update({ status: "sent", resend_message_id: (r.data as any)?.id ?? null, sent_at: new Date().toISOString() })
-      .eq("unique_key", uniqueKey);
-    emailsSent++;
   };
 
   for (const job of projects) {
-    const recipient = String(job.user_email || "").toLowerCase();
-    if (!recipient || !proEmails.has(recipient)) continue;
+    try {
+      const recipient = String(job.user_email || "").toLowerCase();
+      if (!recipient) continue;
+      if (!(await isProUser(String(job.user_id || ""), recipient))) { skippedNotPro++; continue; }
 
-    if (job.prelim_deadline) {
-      const days = diffDaysFromToday(job.prelim_deadline);
-      const win = dueWindow(days);
-      if (win !== null) {
-        await trySend({
-          projectId: job.id,
-          kind: "prelim",
-          window: win,
-          to: recipient,
-          subject: `${win}-Day Warning: ${job.state_code} Preliminary Notice Due (${job.project_name})`,
-          text: `Statutory Alert for ${esc(job.project_name)} (${esc(job.state_code)}):\n\nYour Preliminary Notice deadline is in ${days} days (${job.prelim_deadline}).\n\nDeliver your notice via USPS Certified Mail before this cutoff expires to preserve your mechanics lien rights.\n\nManage your jobs: https://www.subshieldhq.com/dashboard`,
-        });
+      if (job.prelim_deadline) {
+        const days = diffDaysFromToday(job.prelim_deadline);
+        const win = dueWindow(days);
+        if (win !== null) {
+          await trySend({
+            projectId: job.id,
+            kind: "prelim",
+            window: win,
+            to: recipient,
+            subject: `${win}-Day Warning: ${job.state_code} Preliminary Notice Due (${job.project_name})`,
+            text: `Statutory Alert for ${esc(job.project_name)} (${esc(job.state_code)}):\n\nYour Preliminary Notice deadline is in ${days} days (${job.prelim_deadline}).\n\nDeliver your notice via USPS Certified Mail before this cutoff expires to preserve your mechanics lien rights.\n\nManage your jobs: https://www.subshieldhq.com/dashboard`,
+          });
+        }
       }
-    }
 
-    if (job.lien_deadline) {
-      const days = diffDaysFromToday(job.lien_deadline);
-      const win = dueWindow(days);
-      if (win !== null) {
-        await trySend({
-          projectId: job.id,
-          kind: "lien",
-          window: win,
-          to: recipient,
-          subject: `${win}-Day Cutoff: ${job.state_code} Mechanics Lien Deadline (${job.project_name})`,
-          text: `CRITICAL STATUTORY CUTOFF for ${esc(job.project_name)} (${esc(job.state_code)}):\n\nYour final deadline to record a Mechanics Lien is in ${days} days (${job.lien_deadline}).\n\nGenerate a Notice of Intent to Lien immediately: https://www.subshieldhq.com/tools/notice-of-intent-to-lien\nManage your dashboard: https://www.subshieldhq.com/dashboard`,
-        });
+      if (job.lien_deadline) {
+        const days = diffDaysFromToday(job.lien_deadline);
+        const win = dueWindow(days);
+        if (win !== null) {
+          await trySend({
+            projectId: job.id,
+            kind: "lien",
+            window: win,
+            to: recipient,
+            subject: `${win}-Day Cutoff: ${job.state_code} Mechanics Lien Deadline (${job.project_name})`,
+            text: `CRITICAL STATUTORY CUTOFF for ${esc(job.project_name)} (${esc(job.state_code)}):\n\nYour final deadline to record a Mechanics Lien is in ${days} days (${job.lien_deadline}).\n\nGenerate a Notice of Intent to Lien immediately: https://www.subshieldhq.com/tools/notice-of-intent-to-lien\nManage your dashboard: https://www.subshieldhq.com/dashboard`,
+          });
+        }
       }
+    } catch (e: any) {
+      failures++;
+      console.error(`[deadline-alerts] project ${job.id} failed:`, e?.message || e);
     }
   }
 
-  return NextResponse.json({ success: true, emailsSent, failures, skippedDuplicates });
+  return NextResponse.json({ success: true, emailsSent, failures, skippedDuplicates, skippedNotPro, skippedSuppressed });
 }
 
 --- END FILE: app/api/cron/deadline-alerts/route.ts ---
@@ -1975,10 +2091,9 @@ export async function GET(req: Request) {
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
-import { Resend } from "resend";
 import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
 import { STRIPE_PRO_MONTHLY_URL, STRIPE_PRO_ANNUAL_URL } from "@/lib/billing";
-import { esc, unsubscribeUrl } from "@/lib/emailSafety";
+import { esc, unsubscribeUrl, unsubscribeConfigured } from "@/lib/emailSafety";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -1994,12 +2109,6 @@ function supabaseAdmin() {
     );
   }
   return _admin;
-}
-// Lazy Resend client: constructor throws without a key at build-time collection.
-let _resend: Resend | null = null;
-function resendClient(): Resend {
-  if (!_resend) _resend = new Resend(process.env.RESEND_API_KEY || "re_placeholder_build_only");
-  return _resend;
 }
 
 const FROM = "SubShieldHQ <alerts@subshieldhq.com>";
@@ -2033,7 +2142,7 @@ function riskTipForState(stateCode: string): string {
 }
 
 function shell(inner: string, email: string): string {
-  const unsub = unsubscribeUrl(email);
+  const unsub = unsubscribeUrl(email); // throws if unconfigured; caller fails closed
   return `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a; line-height: 1.6;">
     <div style="background: #0f172a; color: #ffffff; padding: 20px 24px; border-radius: 8px 8px 0 0;">
       <strong style="font-size: 18px;">Sub<span style="color: #f59e0b;">Shield</span>HQ</strong>
@@ -2050,17 +2159,32 @@ function shell(inner: string, email: string): string {
   </div>`;
 }
 
-async function isSuppressed(email: string): Promise<boolean> {
-  const { data } = await supabaseAdmin()
+/** FAIL CLOSED: any lookup error means do-not-send. */
+async function isSafeToSend(email: string): Promise<boolean> {
+  const { data, error } = await supabaseAdmin()
     .from("email_suppressions")
     .select("email")
     .eq("email", email)
     .maybeSingle();
-  return !!data;
+  if (error) {
+    console.error(`[lead-nurture] suppression lookup failed for ${email}; NOT sending:`, error.message);
+    return false;
+  }
+  return !data;
 }
 
-/** Claim a durable send slot. Returns true if this run owns the send. */
-async function claimSend(uniqueKey: string, recipient: string, leadId: string | null, step: string): Promise<boolean> {
+const STALE_PENDING_MS = 60 * 60 * 1000;
+type ClaimOutcome = "send" | "skip" | "error";
+
+/**
+ * Durable claim per (lead, step). Rows are NEVER deleted:
+ * - new key -> pending, we send
+ * - sent    -> skip forever
+ * - failed  -> retry (flip to pending), failure history preserved until success overwrites it
+ * - pending -> skip unless stale (>1h crashed), then reclaim; the Resend
+ *              Idempotency-Key (= unique_key) makes reclaim duplicate-safe.
+ */
+async function claimSend(uniqueKey: string, recipient: string, leadId: string | null, step: string): Promise<ClaimOutcome> {
   const { error } = await supabaseAdmin().from("email_sends").insert({
     unique_key: uniqueKey,
     kind: "nurture",
@@ -2069,15 +2193,42 @@ async function claimSend(uniqueKey: string, recipient: string, leadId: string | 
     sequence_step: step,
     status: "pending",
   });
-  if (error) {
-    if ((error as any).code === "23505") return false; // already claimed/sent
-    throw new Error(`email_sends claim failed: ${error.message}`);
+  if (!error) return "send";
+  if ((error as any).code !== "23505") throw new Error(`email_sends claim failed: ${error.message}`);
+  const { data: row, error: readErr } = await supabaseAdmin()
+    .from("email_sends")
+    .select("status, created_at")
+    .eq("unique_key", uniqueKey)
+    .maybeSingle();
+  if (readErr || !row) throw new Error("email_sends claim row unreadable; refusing to send");
+  if (row.status === "sent") return "skip";
+  if (row.status === "failed") {
+    const { data: upd, error: updErr } = await supabaseAdmin()
+      .from("email_sends")
+      .update({ status: "pending" })
+      .eq("unique_key", uniqueKey)
+      .eq("status", "failed")
+      .select("unique_key");
+    if (updErr) throw new Error(`email_sends retry-claim failed: ${updErr.message}`);
+    return upd && upd.length > 0 ? "send" : "skip";
   }
-  return true;
+  const age = Date.now() - new Date(row.created_at).getTime();
+  if (age > STALE_PENDING_MS) {
+    const { data: upd, error: updErr } = await supabaseAdmin()
+      .from("email_sends")
+      .update({ status: "pending" })
+      .eq("unique_key", uniqueKey)
+      .eq("status", "pending")
+      .lt("created_at", new Date(Date.now() - STALE_PENDING_MS).toISOString())
+      .select("unique_key");
+    if (updErr) throw new Error(`email_sends stale-reclaim failed: ${updErr.message}`);
+    return upd && upd.length > 0 ? "send" : "skip";
+  }
+  return "skip";
 }
 
 async function finishSend(uniqueKey: string, status: "sent" | "failed", resendId: string | null, errMsg: string | null) {
-  await supabaseAdmin()
+  const { error } = await supabaseAdmin()
     .from("email_sends")
     .update({
       status,
@@ -2086,6 +2237,29 @@ async function finishSend(uniqueKey: string, status: "sent" | "failed", resendId
       sent_at: status === "sent" ? new Date().toISOString() : null,
     })
     .eq("unique_key", uniqueKey);
+  if (error) console.error(`[lead-nurture] ledger ${status} update failed ${uniqueKey}:`, error.message);
+}
+
+/** Raw Resend send with Idempotency-Key = ledger key (ambiguous-response safe). */
+async function sendViaResend(to: string, subject: string, html: string, idempotencyKey: string): Promise<{ id: string | null; error: string | null }> {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return { id: null, error: "RESEND_API_KEY is not configured" };
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({ from: FROM, to: [to], subject, html }),
+    });
+    const body: any = await res.json().catch(() => null);
+    if (!res.ok) return { id: null, error: `Resend HTTP ${res.status}: ${body?.message || body?.name || "send rejected"}` };
+    return { id: body?.id ?? null, error: null };
+  } catch (e: any) {
+    return { id: null, error: `Resend request threw: ${e?.message || String(e)}` };
+  }
 }
 
 export async function GET(req: Request) {
@@ -2093,6 +2267,10 @@ export async function GET(req: Request) {
   const cronSecret = process.env.CRON_SECRET;
   if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!unsubscribeConfigured()) {
+    console.error("[lead-nurture] unsubscribe secret not configured; refusing to run");
+    return NextResponse.json({ error: "Email configuration missing" }, { status: 500 });
   }
 
   // Wider lookback with durable ledger: each step sends exactly once, ever.
@@ -2132,12 +2310,13 @@ export async function GET(req: Request) {
     const uniqueKey = `lead:${lead.id}:${step}`;
 
     try {
-      if (await isSuppressed(email)) {
-        suppressed++;
+      if (!(await isSafeToSend(email))) {
+        suppressed++; // suppressed OR lookup failed (fail closed); never sends
         continue;
       }
-      const claimed = await claimSend(uniqueKey, email, lead.id, step);
-      if (!claimed) continue; // already sent/claimed in a prior run — never duplicate
+      const claim = await claimSend(uniqueKey, email, lead.id, step);
+      if (claim === "skip") continue; // already sent/claimed — never duplicate
+      if (claim === "error") { failures++; continue; }
 
       let html = "";
       let subject = "";
@@ -2170,14 +2349,14 @@ export async function GET(req: Request) {
       `, email);
       }
 
-      const r = await resendClient().emails.send({ from: FROM, to: email, subject, html });
+      const r = await sendViaResend(email, subject, html, uniqueKey);
       if (r.error) {
         failures++;
-        await finishSend(uniqueKey, "failed", null, String((r.error as any).message || "resend error"));
-        // Release the claim so a later run can retry a transient failure.
-        await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey);
+        // DURABLE failure: row stays with status=failed + error. Next run retries
+        // the same key (provider Idempotency-Key makes the retry duplicate-safe).
+        await finishSend(uniqueKey, "failed", null, r.error.slice(0, 500));
       } else {
-        await finishSend(uniqueKey, "sent", (r.data as any)?.id ?? null, null);
+        await finishSend(uniqueKey, "sent", r.id, null);
         if (step === "day7") sentDay7++;
         else if (step === "day3") sentDay3++;
         else sentDay0++;
@@ -2185,10 +2364,8 @@ export async function GET(req: Request) {
     } catch (e: any) {
       failures++;
       console.error(`[lead-nurture] lead ${lead.id} step ${step} failed:`, e?.message || e);
-      // Claim may exist in pending; release for retry unless already sent.
-      try {
-        await supabaseAdmin().from("email_sends").delete().eq("unique_key", uniqueKey).eq("status", "pending");
-      } catch {}
+      // Record durably when we own a pending claim; never delete the row.
+      try { await finishSend(uniqueKey, "failed", null, String(e?.message || e).slice(0, 500)); } catch {}
     }
   }
 
@@ -2377,6 +2554,141 @@ export async function POST(req: Request) {
 
 --- END FILE: app/api/leads/route.ts ---
 
+--- START FILE: app/api/projects/route.ts ---
+import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
+import { getEntitlement, countUserProjects, MAX_ACTIVE_PROJECTS } from "@/lib/entitlement";
+import { STATE_LIEN_RULES } from "@/lib/statutoryRules";
+import { bounded, isoDateOrNull } from "@/lib/emailSafety";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+/**
+ * Server-side project creation. This is the enforcement point for the
+ * Pro + 30-active-project rules: the dashboard's client checks are only
+ * instant feedback. A database trigger (see supabase/migrations) provides
+ * defense-in-depth for direct writes.
+ */
+export async function POST(req: Request) {
+  const authHeader = req.headers.get("authorization") || "";
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  if (!token) {
+    return NextResponse.json({ error: "Unauthorized. Please log in again." }, { status: 401 });
+  }
+
+  const supabaseUrl = normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceKey) {
+    console.error("[projects] server Supabase configuration missing");
+    return NextResponse.json({ error: "Server configuration missing." }, { status: 500 });
+  }
+  const admin = createClient(supabaseUrl, serviceKey);
+
+  const {
+    data: { user },
+    error: authError,
+  } = await admin.auth.getUser(token);
+  if (authError || !user?.email) {
+    return NextResponse.json({ error: "Invalid or expired session. Please sign in again." }, { status: 401 });
+  }
+
+  // FAIL-CLOSED entitlement via the single shared helper.
+  const ent = await getEntitlement(admin, { userId: user.id, email: user.email });
+  if (!ent.isPro) {
+    return NextResponse.json(
+      { error: "SubShield Pro is required to save tracked jobs. Activate Pro to track up to 30 jobs with automated alerts." },
+      { status: 403 }
+    );
+  }
+
+  let existingCount: number;
+  try {
+    existingCount = await countUserProjects(admin, user.id);
+  } catch (e: any) {
+    console.error("[projects] count failed; denying:", e?.message || e);
+    return NextResponse.json({ error: "Could not verify your project count. Please try again." }, { status: 500 });
+  }
+  if (existingCount >= MAX_ACTIVE_PROJECTS) {
+    return NextResponse.json(
+      { error: `Pro accounts support up to ${MAX_ACTIVE_PROJECTS} active projects. Remove a finished job to add another.` },
+      { status: 409 }
+    );
+  }
+
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object") {
+    return NextResponse.json({ error: "Invalid request." }, { status: 400 });
+  }
+  const projectName = bounded(body.project_name, 120);
+  if (!projectName) {
+    return NextResponse.json({ error: "Enter a project or GC name so your alerts are recognizable." }, { status: 400 });
+  }
+  const stateCode = bounded(body.state_code, 2).toUpperCase();
+  const rule = STATE_LIEN_RULES[stateCode];
+  if (!rule) {
+    return NextResponse.json({ error: "Choose a valid project state." }, { status: 400 });
+  }
+  const lastWorkDate = isoDateOrNull(body.last_work_date);
+  if (!lastWorkDate) {
+    return NextResponse.json({ error: "Enter the last work date so we can calculate your lien cutoff." }, { status: 400 });
+  }
+  const firstWorkDate = isoDateOrNull(body.first_work_date);
+  if (firstWorkDate && firstWorkDate > lastWorkDate) {
+    return NextResponse.json({ error: "First work date cannot be after the last work date. Check the dates and try again." }, { status: 400 });
+  }
+
+  // Deadlines are computed server-side from the state rules (never trusted
+  // from the client), so alerts always match the current statutory table.
+  const parseLocal = (s: string) => {
+    const [y, m, d] = s.split("-").map(Number);
+    return new Date(y, m - 1, d);
+  };
+  const fmt = (dt: Date) =>
+    `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+
+  let prelimStr: string | null = null;
+  if (rule.preliminaryNoticeDays) {
+    const baseStr = rule.noticeTrigger === "last_furnishing" ? lastWorkDate : firstWorkDate;
+    if (baseStr) {
+      const base = parseLocal(baseStr);
+      base.setDate(base.getDate() + rule.preliminaryNoticeDays);
+      prelimStr = fmt(base);
+    }
+  }
+  const lienDate = parseLocal(lastWorkDate);
+  lienDate.setDate(lienDate.getDate() + rule.lienFilingDays);
+  const lienStr = fmt(lienDate);
+
+  const { data, error } = await admin
+    .from("projects")
+    .insert({
+      user_id: user.id,
+      user_email: user.email.toLowerCase(),
+      project_name: projectName,
+      state_code: stateCode,
+      first_work_date: firstWorkDate,
+      last_work_date: lastWorkDate,
+      prelim_deadline: prelimStr,
+      lien_deadline: lienStr,
+    })
+    .select()
+    .single();
+
+  if (error) {
+    // Trigger-raised limit errors surface here too (defense in depth).
+    console.error("[projects] insert failed:", error.message);
+    if (error.message.includes("30") || error.message.includes("limit") || error.message.includes("Pro")) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
+    return NextResponse.json({ error: "Could not save this job. Please try again." }, { status: 500 });
+  }
+  return NextResponse.json({ project: data }, { status: 201 });
+}
+
+--- END FILE: app/api/projects/route.ts ---
+
 --- START FILE: app/api/send-document-copy/route.ts ---
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
@@ -2533,7 +2845,7 @@ export async function POST(req: Request) {
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
-import { normalizeEmail, verifyUnsubscribe } from "@/lib/emailSafety";
+import { normalizeEmail, verifyUnsubscribe, unsubscribeConfigured, esc } from "@/lib/emailSafety";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -2549,59 +2861,100 @@ function supabaseAdmin() {
   return _admin;
 }
 
-function page(message: string, ok: boolean) {
-  const color = ok ? "#065f46" : "#991b1b";
+function page(html: string, status: number) {
   return new NextResponse(
     `<!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>SubShieldHQ Email Preferences</title></head>
     <body style="font-family: Arial, sans-serif; background: #020617; color: #e2e8f0; margin: 0; padding: 24px;">
       <div style="max-width: 560px; margin: 40px auto; background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 28px;">
         <div style="font-weight: bold; font-size: 18px; color: #ffffff;">Sub<span style="color: #f59e0b;">Shield</span>HQ</div>
-        <p style="color: ${color}; font-size: 15px; line-height: 1.6;">${message}</p>
+        ${html}
         <p style="font-size: 13px; color: #94a3b8;">Questions? Email <a href="mailto:support@subshieldhq.com" style="color: #f59e0b;">support@subshieldhq.com</a></p>
       </div>
     </body></html>`,
-    { status: ok ? 200 : 400, headers: { "content-type": "text/html; charset=utf-8" } }
+    { status, headers: { "content-type": "text/html; charset=utf-8" } }
   );
 }
 
-export async function GET(req: Request) {
-  const url = new URL(req.url);
-  const email = normalizeEmail(url.searchParams.get("email") || "");
-  const token = url.searchParams.get("token") || "";
-  if (!email || !verifyUnsubscribe(email, token)) {
-    return page("This unsubscribe link is invalid or expired. Reply to any SubShieldHQ email and we will remove you manually.", false);
-  }
-
+async function suppress(email: string): Promise<boolean> {
   const { error } = await supabaseAdmin()
     .from("email_suppressions")
     .upsert({ email, reason: "unsubscribe" }, { onConflict: "email" });
   if (error) {
     console.error("[unsubscribe] suppression upsert failed:", error.message);
-    return page("We could not process that unsubscribe just now. Please email support@subshieldhq.com and we will remove you manually.", false);
+    return false;
   }
-
-  // Mark lead rows unsubscribed (best effort, visible in logs on failure).
   const { error: leadErr } = await supabaseAdmin()
     .from("lead_reminders")
     .update({ unsubscribed_at: new Date().toISOString() })
     .eq("email", email);
   if (leadErr) console.error("[unsubscribe] lead mark failed:", leadErr.message);
+  return true;
+}
 
-  return page("You have been unsubscribed from SubShieldHQ marketing and reminder email. Transactional account notices (such as sign-in links) may still be sent when you request them.", true);
+/**
+ * GET never changes state (mail scanners pre-fetch links). A valid token
+ * renders a confirmation page; the opt-out happens only on POST below.
+ * RFC 8058: mailbox providers POST to this URL with List-Unsubscribe-Post.
+ */
+export async function GET(req: Request) {
+  if (!unsubscribeConfigured()) {
+    console.error("[unsubscribe] secret not configured; refusing");
+    return page(`<p style="color: #991b1b; font-size: 15px; line-height: 1.6;">Email preferences are temporarily unavailable. Reply to any SubShieldHQ email and we will remove you manually.</p>`, 500);
+  }
+  const url = new URL(req.url);
+  const email = normalizeEmail(url.searchParams.get("email") || "");
+  const token = url.searchParams.get("token") || "";
+  if (!email || !verifyUnsubscribe(email, token)) {
+    return page(`<p style="color: #991b1b; font-size: 15px; line-height: 1.6;">This unsubscribe link is invalid or expired. Reply to any SubShieldHQ email and we will remove you manually.</p>`, 400);
+  }
+  const action = `/api/unsubscribe?email=${encodeURIComponent(email)}&token=${encodeURIComponent(token)}`;
+  return page(
+    `<p style="font-size: 15px; line-height: 1.6; color: #e2e8f0;">Unsubscribe <strong>${esc(email)}</strong> from SubShieldHQ marketing and reminder email?</p>
+     <p style="font-size: 13px; color: #94a3b8; line-height: 1.6;">Transactional account notices (such as sign-in links you request) may still be sent. This button is the only step — opening this page did not unsubscribe you.</p>
+     <form method="POST" action="${esc(action)}">
+       <button type="submit" style="background: #f59e0b; color: #0f172a; font-weight: bold; font-size: 14px; border: none; border-radius: 8px; padding: 10px 18px; cursor: pointer;">Yes, unsubscribe me</button>
+     </form>`,
+    200
+  );
 }
 
 export async function POST(req: Request) {
-  const body = await req.json().catch(() => null);
-  const email = normalizeEmail(body?.email || "");
-  const token = String(body?.token || "");
+  const isForm = (req.headers.get("content-type") || "").includes("application/x-www-form-urlencoded");
+  const url = new URL(req.url);
+  let email: string | null = null;
+  let token = "";
+
+  if (isForm) {
+    // Browser confirmation form AND RFC 8058 one-click POST both land here.
+    // RFC 8058 body is List-Unsubscribe=One-Click with email+token in the URL.
+    const form = await req.formData().catch(() => null);
+    email = normalizeEmail(url.searchParams.get("email") || String(form?.get("email") || ""));
+    token = url.searchParams.get("token") || String(form?.get("token") || "");
+  } else {
+    const body = await req.json().catch(() => null);
+    email = normalizeEmail(body?.email || url.searchParams.get("email") || "");
+    token = String(body?.token || url.searchParams.get("token") || "");
+  }
+
+  if (!unsubscribeConfigured()) {
+    console.error("[unsubscribe] secret not configured; refusing");
+    return NextResponse.json({ error: "Unsubscribe is not configured" }, { status: 500 });
+  }
   if (!email || !verifyUnsubscribe(email, token)) {
+    if (isForm) {
+      return page(`<p style="color: #991b1b; font-size: 15px; line-height: 1.6;">This unsubscribe link is invalid or expired. Reply to any SubShieldHQ email and we will remove you manually.</p>`, 400);
+    }
     return NextResponse.json({ error: "Invalid unsubscribe token" }, { status: 400 });
   }
-  const { error } = await supabaseAdmin()
-    .from("email_suppressions")
-    .upsert({ email, reason: "unsubscribe" }, { onConflict: "email" });
-  if (error) return NextResponse.json({ error: "Failed to unsubscribe" }, { status: 500 });
-  return NextResponse.json({ success: true });
+  const ok = await suppress(email);
+  if (isForm) {
+    return ok
+      ? page(`<p style="color: #065f46; font-size: 15px; line-height: 1.6;">You have been unsubscribed from SubShieldHQ marketing and reminder email. Transactional account notices (such as sign-in links) may still be sent when you request them.</p>`, 200)
+      : page(`<p style="color: #991b1b; font-size: 15px; line-height: 1.6;">We could not process that unsubscribe just now. Please email support@subshieldhq.com and we will remove you manually.</p>`, 500);
+  }
+  return ok
+    ? NextResponse.json({ success: true })
+    : NextResponse.json({ error: "Failed to unsubscribe" }, { status: 500 });
 }
 
 --- END FILE: app/api/unsubscribe/route.ts ---
@@ -2612,6 +2965,7 @@ import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 import { PRO_MONTHLY_PRICE_ID, PRO_ANNUAL_PRICE_ID } from "@/lib/billing";
+import { ENTITLED_STATUSES } from "@/lib/entitlement";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -2654,83 +3008,199 @@ function verifyStripeSignature(rawBody: string, signatureHeader: string, secret:
 }
 
 /**
- * Plan detection by Stripe Price ID / lookup_key ONLY.
- * Never by amount_total: taxes, discounts, trials, proration, or partial
- * payments change the charged total and would misclassify the plan.
+ * FAIL-CLOSED plan detection by Stripe Price ID / lookup_key ONLY.
+ * Returns null for anything unverified (unknown price, missing price,
+ * unapproved product). Callers must NOT grant access on null: they return
+ * 5xx so Stripe retries, or revoke when the subscription itself is gone.
+ * Never by amount_total: taxes, discounts, trials, and proration change
+ * the charged total and would misclassify the plan.
  */
-function planFromPrice(priceId: string | null, lookupKey?: string | null): string {
+function planFromPrice(priceId: string | null, lookupKey?: string | null): "pro_monthly" | "pro_annual" | null {
   if (priceId === PRO_ANNUAL_PRICE_ID || lookupKey === "subshield_pro_annual") return "pro_annual";
   if (priceId === PRO_MONTHLY_PRICE_ID || lookupKey === "subshield_pro_monthly") return "pro_monthly";
-  // Unknown price: default monthly but log loudly. Prefer failing visible over silent misclassification.
-  console.warn(`[webhook] Unknown Stripe price id=${priceId} lookup=${lookupKey}; defaulting pro_monthly`);
-  return "pro_monthly";
+  return null;
 }
 
-async function fetchSubscriptionPrice(subscriptionId: string): Promise<{ priceId: string | null; lookupKey: string | null }> {
+type StripeSub = {
+  id: string;
+  customer: string | null;
+  status: string;
+  email: string | null;
+  priceId: string | null;
+  lookupKey: string | null;
+  plan: "pro_monthly" | "pro_annual" | null;
+};
+
+/** Fetch the CURRENT canonical subscription state from Stripe. Throws on any failure. */
+async function fetchStripeSubscription(subscriptionId: string): Promise<StripeSub> {
   const secret = process.env.STRIPE_SECRET_KEY;
-  if (!secret || !subscriptionId) return { priceId: null, lookupKey: null };
-  try {
-    const res = await fetch(`https://api.stripe.com/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, {
-      headers: { Authorization: `Bearer ${secret}` },
-    });
-    if (!res.ok) return { priceId: null, lookupKey: null };
-    const sub = await res.json();
-    const item = sub?.items?.data?.[0]?.price;
-    return { priceId: item?.id ?? null, lookupKey: item?.lookup_key ?? null };
-  } catch {
-    return { priceId: null, lookupKey: null };
-  }
+  if (!secret) throw new Error("STRIPE_SECRET_KEY is not configured");
+  const res = await fetch(`https://api.stripe.com/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+    headers: { Authorization: `Bearer ${secret}` },
+  });
+  if (!res.ok) throw new Error(`Stripe subscription fetch failed (${res.status})`);
+  const sub: any = await res.json();
+  const item = sub?.items?.data?.[0]?.price;
+  const priceId: string | null = item?.id ?? null;
+  const lookupKey: string | null = item?.lookup_key ?? null;
+  return {
+    id: sub.id,
+    customer: typeof sub.customer === "string" ? sub.customer : null,
+    status: String(sub.status || "").toLowerCase(),
+    email: sub.customer_email || sub.customer_details?.email || null,
+    priceId,
+    lookupKey,
+    plan: planFromPrice(priceId, lookupKey),
+  };
 }
 
-async function syncAccess(opts: {
-  email?: string | null;
-  stripeCustomerId?: string | null;
-  stripeSubscriptionId?: string | null;
-  plan?: string | null;
-  active: boolean;
-  statusLabel: string;
-}) {
+/**
+ * Reconcile local billing rows against the CURRENT Stripe subscription
+ * state. This is the out-of-order defense: whatever event triggered us, the
+ * state we write is Stripe's present truth, so a delayed older event can
+ * never resurrect a canceled subscription or hide a newer past-due one.
+ * Throws on any DB error (caller returns 5xx and keeps the claim retryable).
+ */
+async function syncFromStripeSubscription(sub: StripeSub, fallbackEmail?: string | null) {
   const now = new Date().toISOString();
-  const email = opts.email?.toLowerCase().trim() || null;
+  const active = (ENTITLED_STATUSES as readonly string[]).includes(sub.status);
+  const statusLabel = sub.status || (active ? "active" : "canceled");
+  const email = (sub.email || fallbackEmail || "")?.toLowerCase().trim() || null;
+  const plan = sub.plan;
+
+  // subscriptions row (canonical, keyed by email when known)
   if (email) {
     const { error } = await supabaseAdmin().from("subscriptions").upsert(
-      { email, stripe_customer_id: opts.stripeCustomerId || null, status: opts.statusLabel, updated_at: now },
+      { email, stripe_customer_id: sub.customer, status: statusLabel, updated_at: now },
       { onConflict: "email" }
     );
     if (error) throw new Error(`subscriptions upsert failed: ${error.message}`);
-  } else if (opts.stripeCustomerId) {
+  } else if (sub.customer) {
     const { error } = await supabaseAdmin()
       .from("subscriptions")
-      .update({ status: opts.statusLabel, updated_at: now })
-      .eq("stripe_customer_id", opts.stripeCustomerId);
+      .update({ status: statusLabel, updated_at: now })
+      .eq("stripe_customer_id", sub.customer);
     if (error) throw new Error(`subscriptions update failed: ${error.message}`);
   }
+
+  // profiles rows linked by customer / subscription / email
   let q = supabaseAdmin().from("profiles").select("id");
-  if (opts.stripeCustomerId) q = q.eq("stripe_customer_id", opts.stripeCustomerId);
-  else if (opts.stripeSubscriptionId) q = q.eq("stripe_subscription_id", opts.stripeSubscriptionId);
+  if (sub.customer) q = q.eq("stripe_customer_id", sub.customer);
   else if (email) q = q.ilike("email", email);
   else return;
   const { data: profiles, error: pqErr } = await q.limit(5);
   if (pqErr) throw new Error(`profiles lookup failed: ${pqErr.message}`);
-  const patch: Record<string, unknown> = {
-    subscription_status: opts.statusLabel,
-    is_pro: opts.active,
-    updated_at: now,
-  };
-  if (opts.stripeCustomerId) patch.stripe_customer_id = opts.stripeCustomerId;
-  if (opts.stripeSubscriptionId) patch.stripe_subscription_id = opts.stripeSubscriptionId;
-  if (opts.plan) patch.plan = opts.plan;
-  if (profiles && profiles.length > 0) {
-    for (const p of profiles) {
-      const { error } = await supabaseAdmin().from("profiles").update(patch).eq("id", p.id);
-      if (error) throw new Error(`profiles update failed: ${error.message}`);
+  if (!profiles || profiles.length === 0) {
+    // Also try by subscription id (profile may carry it before customer).
+    const { data: bySub, error: subErr } = await supabaseAdmin()
+      .from("profiles")
+      .select("id")
+      .eq("stripe_subscription_id", sub.id)
+      .limit(5);
+    if (subErr) throw new Error(`profiles lookup (subscription) failed: ${subErr.message}`);
+    if (!bySub || bySub.length === 0) {
+      if (email) console.warn(`[webhook] No profile yet for ${email}; subscriptions row is canonical until signup links it.`);
+      return;
     }
+    await patchProfiles(bySub, sub, statusLabel, active, plan, now);
     return;
   }
-  // Profile may not exist yet (checkout raced signup). The subscriptions row
-  // above is canonical; entitlement helper falls back to it. Do not fabricate
-  // a profile row with an unknown auth id.
-  if (email) console.warn(`[webhook] No profile yet for ${email}; subscriptions row is canonical until signup links it.`);
+  await patchProfiles(profiles, sub, statusLabel, active, plan, now);
+}
+
+async function patchProfiles(
+  profiles: Array<{ id: string }>,
+  sub: StripeSub,
+  statusLabel: string,
+  active: boolean,
+  plan: string | null,
+  now: string
+) {
+  const patch: Record<string, unknown> = {
+    subscription_status: statusLabel,
+    is_pro: active,
+    updated_at: now,
+  };
+  if (sub.customer) patch.stripe_customer_id = sub.customer;
+  patch.stripe_subscription_id = sub.id;
+  if (plan) patch.plan = plan;
+  for (const p of profiles) {
+    const { error } = await supabaseAdmin().from("profiles").update(patch).eq("id", p.id);
+    if (error) throw new Error(`profiles update failed: ${error.message}`);
+  }
+}
+
+/** Revoke access for a customer with no live subscription to reconcile against. */
+async function revokeByCustomer(customerId: string | null, statusLabel: string) {
+  if (!customerId) throw new Error("revoke requires a Stripe customer id");
+  const now = new Date().toISOString();
+  const { error } = await supabaseAdmin()
+    .from("subscriptions")
+    .update({ status: statusLabel, updated_at: now })
+    .eq("stripe_customer_id", customerId);
+  if (error) throw new Error(`subscriptions revoke failed: ${error.message}`);
+  const { data: profiles, error: pqErr } = await supabaseAdmin()
+    .from("profiles")
+    .select("id")
+    .eq("stripe_customer_id", customerId)
+    .limit(5);
+  if (pqErr) throw new Error(`profiles lookup failed: ${pqErr.message}`);
+  for (const p of profiles || []) {
+    const { error } = await supabaseAdmin()
+      .from("profiles")
+      .update({ subscription_status: statusLabel, is_pro: false, updated_at: now })
+      .eq("id", p.id);
+    if (error) throw new Error(`profiles revoke failed: ${error.message}`);
+  }
+}
+
+// A processing claim older than this is considered crashed/abandoned and may
+// be reclaimed by a later delivery. Fresh claims are never acked as done.
+const STALE_CLAIM_MS = 10 * 60 * 1000;
+
+type ClaimResult =
+  | { kind: "claimed" }
+  | { kind: "completed" }
+  | { kind: "inflight" };
+
+async function claimEvent(eventId: string, eventType: string): Promise<ClaimResult> {
+  const now = new Date().toISOString();
+  const { error } = await supabaseAdmin()
+    .from("stripe_events")
+    .insert({ event_id: eventId, event_type: eventType, status: "processing", locked_at: now, processed_at: now });
+  if (!error) return { kind: "claimed" };
+  if ((error as any).code !== "23505") {
+    throw new Error(`stripe_events claim failed: ${error.message}`);
+  }
+  // Row exists: only a definitively completed row may short-circuit.
+  const { data, error: readErr } = await supabaseAdmin()
+    .from("stripe_events")
+    .select("status, locked_at")
+    .eq("event_id", eventId)
+    .maybeSingle();
+  if (readErr || !data) throw new Error("stripe_events row unreadable after conflict");
+  if (data.status === "completed") return { kind: "completed" };
+  const lockedAt = data.locked_at ? new Date(data.locked_at).getTime() : 0;
+  const stale = !Number.isFinite(lockedAt) || Date.now() - lockedAt > STALE_CLAIM_MS;
+  if (!stale && data.status === "processing") return { kind: "inflight" };
+  // failed, or processing-but-stale (crashed): reclaim by refreshing the lock.
+  const { data: reclaimed, error: updErr } = await supabaseAdmin()
+    .from("stripe_events")
+    .update({ status: "processing", locked_at: now, processed_at: now })
+    .eq("event_id", eventId)
+    .eq("status", data.status)
+    .select("event_id");
+  if (updErr) throw new Error(`stripe_events reclaim failed: ${updErr.message}`);
+  if (reclaimed && reclaimed.length > 0) return { kind: "claimed" };
+  return { kind: "inflight" }; // lost the race to another worker; do not ack
+}
+
+async function markEvent(eventId: string, status: "completed" | "failed", note?: string) {
+  const { error } = await supabaseAdmin()
+    .from("stripe_events")
+    .update({ status, status_label: note ?? status, processed_at: new Date().toISOString() })
+    .eq("event_id", eventId);
+  if (error) throw new Error(`stripe_events ${status} update failed: ${error.message}`);
 }
 
 export async function POST(req: Request) {
@@ -2749,88 +3219,106 @@ export async function POST(req: Request) {
 
   const eventId: string | null = event?.id ?? null;
   const eventType: string = event?.type ?? "";
+  if (!eventId) {
+    // Without an idempotency key we cannot safely process; ask Stripe to retry.
+    return NextResponse.json({ error: "Missing event id" }, { status: 500 });
+  }
 
-  // Durable idempotency: claim the event id first. Duplicates are acked, not reprocessed.
-  // If the ledger table is unavailable, fail loudly (500 -> Stripe retries) rather than double-apply.
-  if (eventId) {
-    const { error: claimErr } = await supabaseAdmin()
-      .from("stripe_events")
-      .insert({ event_id: eventId, event_type: eventType, processed_at: new Date().toISOString() });
-    if (claimErr) {
-      const code = (claimErr as any).code;
-      if (code === "23505") {
-        return NextResponse.json({ received: true, duplicate: true });
-      }
-      console.error("[webhook] stripe_events claim failed", claimErr.message);
-      return NextResponse.json({ error: "Webhook ledger unavailable" }, { status: 500 });
-    }
+  let claim: ClaimResult;
+  try {
+    claim = await claimEvent(eventId, eventType);
+  } catch (err: any) {
+    console.error("[webhook] claim failed", err?.message || err);
+    return NextResponse.json({ error: "Webhook ledger unavailable" }, { status: 500 });
+  }
+  if (claim.kind === "completed") {
+    return NextResponse.json({ received: true, duplicate: true });
+  }
+  if (claim.kind === "inflight") {
+    // Another attempt owns this event. Return 5xx (NOT 200) so Stripe retries
+    // after that attempt finishes, instead of acking work that may never land.
+    return NextResponse.json({ error: "Event already processing" }, { status: 503 });
   }
 
   try {
     if (event.type === "checkout.session.completed") {
       const session = event.data.object;
-      const email = (session.customer_details?.email || session.customer_email || "").toLowerCase().trim();
-      const customerId = session.customer || null;
-      const subscriptionId = session.subscription || null;
-      let priceId: string | null = null;
-      let lookupKey: string | null = null;
-      if (subscriptionId) {
-        const fetched = await fetchSubscriptionPrice(subscriptionId);
-        priceId = fetched.priceId;
-        lookupKey = fetched.lookupKey;
+      const email = (session.customer_details?.email || session.customer_email || "").toLowerCase().trim() || null;
+      const subscriptionId = typeof session.subscription === "string" ? session.subscription : null;
+      if (!subscriptionId) {
+        // One-time payment or malformed session: nothing to grant. If the
+        // session carries an approved price in line_items we still refuse
+        // to grant Pro without a verified subscription (fail closed).
+        throw new Error("checkout.session.completed without subscription id; refusing to grant access");
       }
-      // Fall back to line_items on the session when subscription fetch failed.
-      if (!priceId && Array.isArray(session.line_items?.data)) {
-        priceId = session.line_items.data[0]?.price?.id ?? null;
-        lookupKey = session.line_items.data[0]?.price?.lookup_key ?? null;
+      // Reconcile against Stripe's CURRENT subscription state. The session's
+      // payment_status alone never grants access.
+      const sub = await fetchStripeSubscription(subscriptionId);
+      if (!sub.plan) {
+        throw new Error(`unverified price on subscription ${subscriptionId} (price=${sub.priceId}); refusing to grant access`);
       }
-      const plan = planFromPrice(priceId, lookupKey);
-      const isPaid = session.payment_status === "paid" || session.mode === "subscription";
-      await syncAccess({
-        email: email || null,
-        stripeCustomerId: customerId,
-        stripeSubscriptionId: subscriptionId,
-        plan,
-        active: isPaid,
-        statusLabel: isPaid ? "active" : "incomplete",
-      });
-    } else if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
-      const subscription = event.data.object;
-      const item = subscription?.items?.data?.[0]?.price;
-      const plan = planFromPrice(item?.id ?? null, item?.lookup_key ?? null);
-      const status = String(subscription.status || "").toLowerCase();
-      const isActive = status === "active" || status === "trialing";
-      // Preserve Stripe's real status label (past_due/canceled/unpaid...) instead of collapsing to inactive.
-      await syncAccess({
-        email: subscription.customer_email || null,
-        stripeCustomerId: subscription.customer || null,
-        stripeSubscriptionId: subscription.id || null,
-        plan,
-        active: isActive,
-        statusLabel: status || (isActive ? "active" : "canceled"),
-      });
+      await syncFromStripeSubscription(sub, email);
+    } else if (
+      event.type === "customer.subscription.updated" ||
+      event.type === "customer.subscription.created" ||
+      event.type === "customer.subscription.deleted"
+    ) {
+      const subscriptionId = event.data.object?.id;
+      if (!subscriptionId) throw new Error("subscription event without id");
+      let sub: StripeSub;
+      try {
+        sub = await fetchStripeSubscription(subscriptionId);
+      } catch (e: any) {
+        if (event.type === "customer.subscription.deleted") {
+          // Subscription is gone from Stripe: revoke, never resurrect.
+          const customerId = event.data.object?.customer || null;
+          await revokeByCustomer(customerId, "canceled");
+          await markEvent(eventId, "completed", eventType);
+          return NextResponse.json({ received: true });
+        }
+        throw e;
+      }
+      if (!sub.plan && (ENTITLED_STATUSES as readonly string[]).includes(sub.status)) {
+        // Active/trialing but on an unapproved price: fail closed + retry
+        // rather than granting Pro for an unverified product.
+        throw new Error(`unverified price on subscription ${subscriptionId} (price=${sub.priceId}); refusing to grant access`);
+      }
+      await syncFromStripeSubscription(sub, event.data.object?.customer_email || null);
     } else if (event.type === "invoice.payment_failed") {
       const invoice = event.data.object;
-      await syncAccess({ stripeCustomerId: invoice.customer || null, active: false, statusLabel: "past_due" });
+      const subscriptionId = typeof invoice.subscription === "string" ? invoice.subscription : null;
+      if (subscriptionId) {
+        // Reconcile: Stripe's current status decides (past_due/unpaid/...).
+        const sub = await fetchStripeSubscription(subscriptionId);
+        await syncFromStripeSubscription(sub, invoice.customer_email || null);
+      } else {
+        await revokeByCustomer(invoice.customer || null, "past_due");
+      }
     } else if (event.type === "charge.refunded" || event.type === "charge.dispute.created") {
-      // Refund/dispute: revoke immediately. Reversal requires a new paid subscription event.
       const obj = event.data.object;
-      await syncAccess({ stripeCustomerId: obj.customer || null, active: false, statusLabel: "canceled" });
+      const subscriptionId =
+        typeof obj.subscription === "string" ? obj.subscription :
+        typeof obj.invoice === "string" ? null : null;
+      if (subscriptionId) {
+        const sub = await fetchStripeSubscription(subscriptionId);
+        await syncFromStripeSubscription(sub, null);
+      } else {
+        // Refund/dispute with no reconcilable subscription: revoke now.
+        // A later verified paid subscription event restores access.
+        await revokeByCustomer(obj.customer || null, "canceled");
+      }
     }
-    // Record outcome on the ledger row (best effort; claim already protects idempotency).
-    if (eventId) {
-      await supabaseAdmin()
-        .from("stripe_events")
-        .update({ status_label: eventType })
-        .eq("event_id", eventId);
-    }
+    // Unhandled event types are acked as completed no-ops (Stripe may send
+    // many types; only the ones above mutate billing state).
+    await markEvent(eventId, "completed", eventType);
     return NextResponse.json({ received: true });
-  } catch (err) {
-    // Processing failed AFTER claiming. Remove the claim so Stripe's retry can reprocess.
-    if (eventId) {
-      await supabaseAdmin().from("stripe_events").delete().eq("event_id", eventId);
+  } catch (err: any) {
+    console.error("[webhook] handler error", err?.message || err);
+    try {
+      await markEvent(eventId, "failed", String(err?.message || "handler error").slice(0, 300));
+    } catch (markErr: any) {
+      console.error("[webhook] failed-mark error", markErr?.message || markErr);
     }
-    console.error("[webhook] handler error", err);
     return NextResponse.json({ error: "Webhook handler error" }, { status: 500 });
   }
 }
@@ -2844,7 +3332,7 @@ import { TRADE_PROFILES } from "@/lib/tradeProfiles";
 import PartnerAffiliateCards from "@/components/PartnerAffiliateCards";
 
 export const metadata: Metadata = {
-  title: "Commercial Subcontractor Bid & Labor Burden Calculators by Trade | SubShieldHQ",
+  title: "Commercial Subcontractor Bid & Labor Burden Calculators by Trade",
   description:
     "Free trade-specific commercial construction bid calculators. Factor workers' comp, FICA/FUTA payroll burden, overhead recovery, and net profit margin across 20+ specialty trades.",
   alternates: {
@@ -3297,9 +3785,10 @@ export default function ContactPage() {
 --- START FILE: app/dashboard/layout.tsx ---
 import type { Metadata } from "next";
 export const metadata: Metadata = {
-  title: "Pro Dashboard — Lien Deadline Tracker",
+  title: { absolute: "Pro Dashboard — Lien Deadline Tracker | SubShieldHQ" },
   description: "SubShield Pro member dashboard for tracking preliminary notice and lien filing deadlines across up to 30 jobs.",
   robots: { index: false, follow: false },
+  alternates: { canonical: null },
 };
 export default function Layout({ children }: { children: React.ReactNode }) { return <>{children}</>; }
 
@@ -3521,26 +4010,32 @@ export default function ProDashboardPage() {
     const lienStr = formatIsoDate(lastDateObj);
 
     setSavingProject(true);
-    const { data, error } = await supabase
-      .from("projects")
-      .insert({
-        user_id: user.id,
-        user_email: user.email.toLowerCase(),
+    // Server enforces Pro + 30-project limit (lib/entitlement + DB trigger).
+    // Deadlines are recomputed server-side; prelimStr/lienStr above remain
+    // only as instant client-side feedback values.
+    const { data: { session } } = await supabase.auth.getSession();
+    const res = await fetch("/api/projects", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session?.access_token || ""}`,
+      },
+      body: JSON.stringify({
         project_name: cleanName,
         state_code: stateCode,
         first_work_date: firstWorkDate || null,
         last_work_date: lastWorkDate,
-        prelim_deadline: prelimStr,
-        lien_deadline: lienStr,
-      })
-      .select()
-      .single();
+      }),
+    }).catch(() => null);
+    const payload: any = res ? await res.json().catch(() => null) : null;
+    const data = payload?.project || null;
+    const error = !res ? { message: "Network error saving this job. Please try again." }
+      : !res.ok ? { message: payload?.error || "Could not save this job. Please try again." }
+      : null;
 
     setSavingProject(false);
     if (error) {
-      setFormError(error.message.includes("row-level security") || error.message.toLowerCase().includes("policy")
-        ? "This save was blocked by account permissions. Confirm you are signed in with your Pro email, then try again."
-        : error.message);
+      setFormError(error.message);
     } else if (data) {
       setProjects((prev) =>
         [...prev, data].sort((a, b) =>
@@ -3841,9 +4336,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Commercial Subcontractor Legal, Lien & Estimating Guides | SubShieldHQ",
+  title: "Commercial Subcontractor Legal, Lien & Estimating Guides",
   description:
     "Practical commercial construction guides covering 50-state mechanics lien deadlines, retainage and pay-if-paid laws, and true markup vs. gross margin math.",
+  openGraph: {
+    title: "Commercial Subcontractor Guides | SubShieldHQ",
+    description: "50-state lien deadlines, retainage and pay-if-paid rules, and markup vs. margin math for trade contractors.",
+    url: "https://www.subshieldhq.com/guides",
+    siteName: "SubShieldHQ",
+    locale: "en_US",
+    type: "website",
+  },
   alternates: {
     canonical: "/guides",
   },
@@ -4686,7 +5189,7 @@ function slugifyState(name: string): string {
 }
 
 export const metadata: Metadata = {
-  title: "50-State Mechanics Lien & Preliminary Notice Calculators | SubShieldHQ",
+  title: "50-State Mechanics Lien & Preliminary Notice Calculators",
   description:
     "Select your project state to calculate statutory preliminary notice deadlines, final mechanics lien recording windows, and free .ics calendar reminders across all 50 states + D.C.",
   alternates: {
@@ -5067,7 +5570,7 @@ function slugifyState(name: string): string {
 }
 
 export const metadata: Metadata = {
-  title: "Preliminary Notice Requirements by State (50-State Subcontractor Guide) | SubShieldHQ",
+  title: "Preliminary Notice Requirements by State (50-State Subcontractor Guide)",
   description:
     "State-by-state guide to mandatory construction preliminary notices, Notice to Owner (NTO), and Notice of Furnishing deadlines across all 50 states + D.C.",
   alternates: {
@@ -5547,7 +6050,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Privacy Policy | SubShieldHQ",
+  title: "Privacy Policy",
   description:
     "Privacy Policy detailing how SubShieldHQ handles browser-local estimating calculations, Pro account data, and third-party sub-processors.",
   alternates: {
@@ -5645,9 +6148,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Free Commercial Subcontractor Bid & Payment Templates | SubShieldHQ",
+  title: "Free Commercial Subcontractor Bid & Payment Templates",
   description:
     "Download free commercial subcontractor bid proposal spreadsheets, conditional lien waiver templates, and Notice of Intent demand letters.",
+  openGraph: {
+    title: "Free Subcontractor Bid & Payment Templates | SubShieldHQ",
+    description: "Free bid estimator spreadsheet, lien waiver templates, and Notice of Intent demand letters.",
+    url: "https://www.subshieldhq.com/templates",
+    siteName: "SubShieldHQ",
+    locale: "en_US",
+    type: "website",
+  },
   alternates: {
     canonical: "/templates",
   },
@@ -5896,7 +6407,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "Terms of Service | SubShieldHQ",
+  title: "Terms of Service",
   description:
     "Terms of Service, Unauthorized Practice of Law (UPL) disclaimer, subscription billing terms, and limitation of liability for SubShieldHQ.",
   alternates: {
@@ -6014,14 +6525,14 @@ import { TRADE_PROFILES } from "@/lib/tradeProfiles";
 const STRIPE_PRO_URL = "https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00";
 
 export const metadata: Metadata = {
-  title: "Free Construction Estimating & Subcontractor Lien Tools | SubShieldHQ",
+  title: "Free Construction Estimating & Subcontractor Lien Tools",
   description:
     "Free subcontractor calculators and payment protection generators: Direct Cost Bid Estimator, Labor Burden Calculator, Conditional Lien Waiver PDF Generator, Notice of Intent to Lien Letter, and 50-State Lien Deadlines.",
   alternates: {
     canonical: "/tools",
   },
   openGraph: {
-    title: "Free Construction Estimating & Subcontractor Lien Tools | SubShieldHQ",
+    title: "Free Construction Estimating & Subcontractor Lien Tools",
     description:
       "Open-access estimating calculators, PDF lien waiver generators, and 50-state statutory deadline trackers built for trade contractors.",
     url: "https://www.subshieldhq.com/tools",
@@ -6606,7 +7117,7 @@ export default function ContractRedFlagScannerPage() {
                 🔒 Locked to Active SubShield Pro Members
               </h2>
               <p className="text-xs sm:text-sm text-slate-300 max-w-xl leading-relaxed">
-                Sign in to your Pro account to scan unlimited subcontract clauses, or activate SubShield Pro ($19/mo) for automated 30-job lien alerts plus full AI contract red-flag analysis.
+                Sign in to your Pro account to scan subcontract clauses (hourly fair-use limits apply), or activate SubShield Pro ($19/mo) for automated 30-job lien alerts plus AI contract red-flag analysis.
               </p>
             </div>
             <div className="flex flex-wrap gap-3 shrink-0">
@@ -10627,21 +11138,60 @@ export function isoDateOrNull(v: unknown): string | null {
   return s;
 }
 
-/** HMAC token for unsubscribe links. Requires UNSUBSCRIBE_SECRET (falls back to CRON_SECRET). */
-export function unsubscribeToken(email: string): string {
+/**
+ * Unsubscribe HMAC secret. FAIL CLOSED: with no configured secret we refuse
+ * to mint or verify tokens instead of signing with a publicly known empty
+ * key (which would let anyone forge a valid unsubscribe for any address).
+ * Throws a configuration error; callers must surface it as a server error,
+ * never silently proceed.
+ */
+export function unsubscribeSecret(): string {
   const secret = process.env.UNSUBSCRIBE_SECRET || process.env.CRON_SECRET || "";
-  return crypto.createHmac("sha256", secret).update(email.toLowerCase()).digest("hex").slice(0, 32);
+  if (!secret || secret.length < 16) {
+    throw new Error("Unsubscribe secret is not configured (set UNSUBSCRIBE_SECRET or CRON_SECRET)");
+  }
+  return secret;
 }
 
+export function unsubscribeConfigured(): boolean {
+  try {
+    unsubscribeSecret();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** HMAC token for unsubscribe links. Requires a configured secret (throws otherwise). */
+export function unsubscribeToken(email: string): string {
+  return crypto
+    .createHmac("sha256", unsubscribeSecret())
+    .update(email.toLowerCase())
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * Human-clickable unsubscribe URL. GET on this URL shows a confirmation page
+ * and does NOT unsubscribe by itself (mail scanners pre-fetch links); the
+ * actual opt-out happens on the confirmation POST. Throws if unconfigured.
+ */
 export function unsubscribeUrl(email: string): string {
   return `https://www.subshieldhq.com/api/unsubscribe?email=${encodeURIComponent(email)}&token=${unsubscribeToken(email)}`;
 }
 
 export function verifyUnsubscribe(email: string, token: string): boolean {
-  const expected = unsubscribeToken(email);
+  let expected: string;
   try {
-    return token.length === expected.length &&
-      crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
+    expected = unsubscribeToken(email);
+  } catch {
+    return false; // unconfigured secret: nothing verifies (fail closed)
+  }
+  try {
+    return (
+      token.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected))
+    );
   } catch {
     return false;
   }
@@ -10680,18 +11230,22 @@ import { normalizeSupabaseUrl } from "@/lib/supabaseClient";
 /**
  * Single source of truth for SubShield Pro entitlement.
  *
- * Policy (explicit, no silent fallbacks):
- * - A user is Pro only when a trusted record says so:
+ * Policy (explicit, fail-closed, no silent fallbacks):
+ * - A user is Pro only when a trusted record says so AND every lookup that
+ *   was attempted succeeded. Any database error makes the check FAIL CLOSED
+ *   (isPro=false) rather than guessing from a second table.
  *   1. subscriptions row (matched by lowercased email) with status active/trialing, OR
  *   2. profiles row (matched by id, stripe_customer_id, or stripe_subscription_id)
  *      with is_pro = true AND subscription_status in (active, trialing).
+ * - When a subscriptions row exists it is authoritative for that email: a
+ *   stale "active" there wins only because the webhook is the sole writer
+ *   and reconciles it against Stripe (see webhook route). Callers must not
+ *   invent their own fallback logic.
  * - past_due, canceled, incomplete, unpaid, or missing records are NOT Pro.
- *   Failed-payment grace periods, if ever offered, must be added here deliberately
- *   together with a Stripe test-mode test — never by broadening these checks ad hoc.
  * - plan === "pro" alone never grants access (legacy rows must also have is_pro).
  */
-
 export const ENTITLED_STATUSES = ["active", "trialing"] as const;
+export const MAX_ACTIVE_PROJECTS = 30;
 
 export type Entitlement = {
   isPro: boolean;
@@ -10716,6 +11270,10 @@ function normStatus(v: unknown): string | null {
   return s || null;
 }
 
+function isEntitledStatus(status: string | null): boolean {
+  return !!status && (ENTITLED_STATUSES as readonly string[]).includes(status);
+}
+
 export async function getEntitlement(
   admin: SupabaseClient,
   opts: {
@@ -10734,19 +11292,26 @@ export async function getEntitlement(
     email: opts.email?.toLowerCase().trim() ?? null,
     source: null,
   };
+  const email = opts.email?.toLowerCase().trim() || null;
 
   // 1. subscriptions table by email (canonical billing record written by webhook)
-  if (opts.email) {
-    const { data } = await admin
+  if (email) {
+    const { data, error } = await admin
       .from("subscriptions")
       .select("email, status, stripe_customer_id")
-      .ilike("email", opts.email.toLowerCase().trim())
+      .ilike("email", email)
       .maybeSingle();
+    if (error) {
+      // FAIL CLOSED: a broken billing lookup must never grant access from
+      // a secondary table guess.
+      console.error("[entitlement] subscriptions lookup failed; denying:", error.message);
+      return empty;
+    }
     if (data) {
       const status = normStatus(data.status);
       return {
         ...empty,
-        isPro: !!status && (ENTITLED_STATUSES as readonly string[]).includes(status),
+        isPro: isEntitledStatus(status),
         status,
         stripeCustomerId: data.stripe_customer_id ?? empty.stripeCustomerId,
         source: "subscriptions",
@@ -10761,16 +11326,17 @@ export async function getEntitlement(
   if (opts.userId) q = q.eq("id", opts.userId);
   else if (opts.stripeCustomerId) q = q.eq("stripe_customer_id", opts.stripeCustomerId);
   else if (opts.stripeSubscriptionId) q = q.eq("stripe_subscription_id", opts.stripeSubscriptionId);
-  else if (opts.email) q = q.ilike("email", opts.email.toLowerCase().trim());
+  else if (email) q = q.ilike("email", email);
   else return empty;
 
-  const { data: profile } = await q.maybeSingle();
+  const { data: profile, error: profileErr } = await q.maybeSingle();
+  if (profileErr) {
+    console.error("[entitlement] profiles lookup failed; denying:", profileErr.message);
+    return empty;
+  }
   if (!profile) return empty;
   const status = normStatus(profile.subscription_status);
-  const entitled =
-    profile.is_pro === true &&
-    !!status &&
-    (ENTITLED_STATUSES as readonly string[]).includes(status);
+  const entitled = profile.is_pro === true && isEntitledStatus(status);
   return {
     isPro: entitled,
     plan: profile.plan ?? null,
@@ -10780,6 +11346,19 @@ export async function getEntitlement(
     email: profile.email?.toLowerCase().trim() ?? empty.email,
     source: "profiles",
   };
+}
+
+/**
+ * Count a user's tracked projects. Throws on database error so callers can
+ * fail closed instead of treating "unknown" as "under the limit".
+ */
+export async function countUserProjects(admin: SupabaseClient, userId: string): Promise<number> {
+  const { count, error } = await admin
+    .from("projects")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId);
+  if (error) throw new Error(`projects count failed: ${error.message}`);
+  return count ?? 0;
 }
 
 --- END FILE: lib/entitlement.ts ---
