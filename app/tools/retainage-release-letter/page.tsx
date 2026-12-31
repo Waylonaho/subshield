@@ -230,7 +230,7 @@ export default function RetainageReleaseLetterPage() {
             <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/30 border border-amber-500/40 rounded-xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5 print:hidden">
               <div className="space-y-1.5">
                 <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">SubShield Pro • $19/mo or $179/yr</span>
-                <h2 className="text-base font-extrabold text-white">Save This Job &amp; Never Lose Retainage to a Missed Cutoff</h2>
+                <h2 className="text-base font-extrabold text-white">Save This Job — Calendar the Cutoff Before Retainage Is at Risk</h2>
                 <p className="text-xs text-slate-300 leading-relaxed">Pro saves the job and tracks retainage + lien deadlines with automated 14-day, 7-day, and 2-day alerts across up to 30 active jobs.</p>
               </div>
               <div className="flex flex-col gap-2 shrink-0 w-full sm:w-auto">

@@ -79,6 +79,13 @@ export default function PartnerAffiliateCards({
         <p className="text-xs sm:text-sm text-slate-400 max-w-3xl leading-relaxed">
           {subtitle}
         </p>
+        <p className="text-[11px] text-slate-500 max-w-3xl leading-relaxed">
+          Affiliate disclosure: links on this page are affiliate links. If you join through them, SubShieldHQ may earn a commission at no extra cost to you.{" "}
+          <Link href="/affiliate-disclosure" className="text-amber-400 hover:underline font-semibold">
+            Read our affiliate disclosure
+          </Link>
+          .
+        </p>
       </div>
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {partners.map((p) => (

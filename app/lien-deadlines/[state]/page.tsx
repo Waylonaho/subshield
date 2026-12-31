@@ -223,6 +223,35 @@ export default async function StateLienDeadlinePage({
           </div>
         </section>
 
+        {/* Pro deadline-tracking CTA */}
+        <section className="bg-slate-900 border border-amber-500/30 rounded-2xl p-6 sm:p-8 flex flex-col md:flex-row items-center justify-between gap-6">
+          <div className="space-y-1">
+            <span className="text-xs font-bold uppercase tracking-wider text-amber-500">
+              SubShield Pro — $19/mo
+            </span>
+            <h3 className="text-xl font-bold text-white">
+              Get 14/7/2-day alerts before your {rule.name} filing window closes
+            </h3>
+            <p className="text-sm text-slate-400 max-w-xl">
+              Track this deadline automatically across up to 30 jobs. Pro sends 14/7/2-day alerts before your prelim and lien windows close.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-3 shrink-0">
+            <a
+              href="https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00"
+              className="px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition"
+            >
+              Activate Pro — $19/mo
+            </a>
+            <Link
+              href="/dashboard"
+              className="px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold text-sm transition"
+            >
+              See How Pro Alerts Work
+            </Link>
+          </div>
+        </section>
+
         <PartnerAffiliateCards />
         {/* Internal Link Directory of All 51 Jurisdictions */}
         <section className="border-t border-slate-800 pt-10 space-y-4">

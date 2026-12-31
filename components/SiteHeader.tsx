@@ -24,13 +24,13 @@ export default function SiteHeader({
   const [open, setOpen] = useState(false);
   return (
     <header className="border-b border-slate-800 bg-slate-900/60 backdrop-blur sticky top-0 z-50">
-      <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
+      <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between gap-3 min-w-0">
         <Link href="/" className="font-extrabold text-xl tracking-tight text-white shrink-0">
           Sub<span className="text-amber-500">Shield</span>HQ
         </Link>
 
         {/* Desktop nav */}
-        <nav aria-label="Primary" className="hidden md:flex items-center gap-5 text-xs font-semibold">
+        <nav aria-label="Primary" className="hidden lg:flex items-center gap-5 text-xs font-semibold min-w-0">
           {NAV.map((n) => (
             <Link key={n.href} href={n.href} className="text-slate-300 hover:text-white transition">
               {n.label}
@@ -38,7 +38,7 @@ export default function SiteHeader({
           ))}
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 min-w-0">
           <Link
             href={proHref}
             className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold transition"
@@ -48,7 +48,7 @@ export default function SiteHeader({
           {showProButton && (
             <a
               href="https://buy.stripe.com/28E14n6FPd3fgpK8K52VG00"
-              className="hidden sm:inline-block text-xs px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold transition"
+              className="hidden md:inline-block text-xs px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold transition whitespace-nowrap"
             >
               Pro — $19/mo
             </a>
@@ -60,7 +60,7 @@ export default function SiteHeader({
             aria-controls="mobile-nav"
             aria-label={open ? "Close navigation menu" : "Open navigation menu"}
             onClick={() => setOpen((v) => !v)}
-            className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 cursor-pointer"
+            className="lg:hidden inline-flex items-center justify-center w-9 h-9 shrink-0 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 cursor-pointer"
           >
             <span aria-hidden="true" className="text-base leading-none">{open ? "✕" : "☰"}</span>
           </button>
@@ -69,7 +69,7 @@ export default function SiteHeader({
 
       {/* Mobile nav panel */}
       {open && (
-        <nav id="mobile-nav" aria-label="Mobile" className="md:hidden border-t border-slate-800 bg-slate-900/95">
+        <nav id="mobile-nav" aria-label="Mobile" className="lg:hidden border-t border-slate-800 bg-slate-900/95">
           <ul className="max-w-6xl mx-auto px-4 py-3 grid grid-cols-2 gap-1 text-sm">
             {NAV.map((n) => (
               <li key={n.href}>

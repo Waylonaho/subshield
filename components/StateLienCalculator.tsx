@@ -296,7 +296,7 @@ export default function StateLienCalculator({ rule }: { rule: StateLienRule }) {
       <div className="rounded-xl bg-gradient-to-r from-amber-500/15 via-slate-950 to-slate-950 border border-amber-500/35 p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div className="space-y-1">
           <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400">
-            Never Miss This {rule.code} Cutoff
+            Get Alerts Before This {rule.code} Cutoff
           </span>
           <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
             Don&apos;t rely on a single calendar ping. Track up to{" "}
